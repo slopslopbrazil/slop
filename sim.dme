@@ -1,0 +1,2681 @@
+// Water test world: a maze on SS13's grid (32px tiles, a 15x15 view), two water simulations and a player who pushes
+// water around. Everything physical runs in C++ (src/) through byondapi; DM only forwards input and ticks it.
+// Build: make; host: make run; join from Fugue's "local server" entry (127.0.0.1:6000).
+#define LIB "./libsim.so"
+#define MAP_SIZE 49              // 16 maze cells of 3 tiles, plus the outer wall
+#define CENTER (round(MAP_SIZE / 2) + 1)
+#define ROOM_RADIUS 4            // the open room round the centre is 9x9
+// Rooms kept full of liquid (1-based tiles, inclusive): blood on the left edge, water on the right, both 5x7.
+#define BLOOD_ROOM 2, CENTER - 3, 6, CENTER + 3
+#define WATER_ROOM MAP_SIZE - 5, CENTER - 3, MAP_SIZE - 1, CENTER + 3
+// The wave pool, below the spawn room: 15x9 tiles, the size of icons/pool_*.png.
+#define POOL_X1 CENTER - 7
+#define POOL_Y1 3
+#define POOL_ROOM POOL_X1, POOL_Y1, CENTER + 7, POOL_Y1 + 8
+#define POOL_WAVES 7             // idle wave filters, as in the DM reference's water example
+#define POOL_RIPPLES 20          // ripple filters the C++ side reuses (byondapi's waves.cpp: kMaxActive)
+#define POOL_REPEAT 8            // ripple wavelength in px (waves.cpp: kRepeat)
+#define SURFACE_LAYER MOB_LAYER + 0.5  // between a player's lower and upper half
+#define FOV_LAYER 30             // darkness, over everything on the map
+// Planes, drawn in this order: the floor and walls (0), the water's edge line, water droplets, blood droplets,
+// players, darkness.
+#define GORE_POOL_PLANE 1        // blood pools on the floor (blood.cpp), thresholded into one outline by its master
+#define WATER_EDGE_PLANE 2
+#define WATER_PLANE 3
+#define BLOOD_PLANE 4
+#define PLAYER_PLANE 5           // the players' lower bodies (legs, groin), and everything else of theirs
+#define WATER_OVER_PLANE 6       // water again, over the lower bodies only (masked by them): wading
+#define PLAYER_UPPER_PLANE 7     // the players' upper bodies (chest, arms, head), over the water
+#define LIGHTING_PLANE 8         // the light map, multiplied onto everything under it (light.cpp)
+#define FIRE_PLANE 9             // the flames, over the players
+#define SMOKE_PLANE 10           // smoke, over the flames
+#define FOV_PLANE 12
+#define HUD_PLANE 30             // the FPS counter, over everything
+#define LIGHT_AMBIENT "#2e2e3d"  // the light where no lamp reaches: dim blue night
+#define CLIENT_FPS 144           // frames the client draws a second; the server still ticks at WORLD_FPS. BYOND keeps
+                                 // a frame time in whole ms, so 144 becomes 7 ms: 142.9 fps (6 ms would be 166.7)
+#define ROOM_DROPLETS_PER_TILE 12  // under what the liquid packs to, so a full room does not push droplets out
+#define WORLD_FPS 60
+#define MAX_HEALTH 100
+#define BLOOD_LOW 4000           // ml of blood under which a body loses health (it starts with 5000)
+#define BLOOD_DRAIN 200          // health lost a second per this many ml under BLOOD_LOW
+#define SWORD_SEVER_CHANCE 40    // percent: a sword's cut takes the limb off
+#define SWORD_RESPAWN 200        // deciseconds before a taken sword's spot gets a new one
+#define SLASH_MAX 40             // px: the longest a sword slash's line can be dragged
+#define SLASH_TIME 10            // deciseconds: a slash held longer is let go
+#define SLASH_COOLDOWN 6         // deciseconds between slashes
+#define CUT_REACH 44             // px from the attacker's centre to the target's for a cut or a blow
+#define PLAYER_SPEED 4           // px a tick: 240 px (7.5 tiles) a second
+#define MAX_DRAG_SLOWDOWN 0.66   // at full drag (deep in blood or clinging water) the player keeps a third of their speed
+
+#define CLICK_DROPLETS 40        // a click pours this many droplets
+#define DRAG_DROPLETS 4          // per tick while dragging
+#define SOURCE_VOLUME 25         // a turf-water source holds this much water (tiles of depth x tiles)
+
+var/list/players = list()
+
+world
+	name = "byondapi water"
+	icon_size = 32
+	fps = WORLD_FPS
+	view = 7                     // 15x15 tiles, as SS13
+	maxx = MAP_SIZE
+	maxy = MAP_SIZE
+	maxz = 1
+	movement_mode = PIXEL_MOVEMENT_MODE  // players move by pixels, not tiles
+	turf = /turf/floor
+	mob = /mob/player
+
+world/New()
+	..()
+	var/walls = call_ext(LIB, "byond:MazeBuild")(/turf/wall, MAP_SIZE, MAP_SIZE, rand(1, 16777215), ROOM_RADIUS, BLOOD_ROOM, WATER_ROOM, POOL_ROOM)
+	call_ext(LIB, "byond:LiquidInit")(/obj/droplet/water, /obj/droplet/blood, /obj/water, /obj/bubble)
+	call_ext(LIB, "byond:DigInit")(/turf/floor, /obj/wall_block)
+	call_ext(LIB, "byond:FireInit")(/obj/fire, /obj/fire_light, /obj/vapor)
+	call_ext(LIB, "byond:LightInit")(/obj/lighting_tile, LIGHT_AMBIENT)
+	var/list/parts = list()
+	for(var/name in body_parts)
+		parts += name
+	call_ext(LIB, "byond:BloodInit")(/obj/blood_pool, /obj/blood_stain, /obj/blood_drop, /obj/bullet, blood_owner_map(parts), parts)
+	spawn_dummy()
+	if(world.params["selftest"] == "perf")
+		spawn(10) perf_selftest()
+	else if(world.params["selftest"] == "fire")
+		spawn(10) fire_selftest()
+	else if(world.params["selftest"])
+		spawn(10) blood_selftest(dummy)
+	spawn() while(1)
+		sleep(10)
+		blood_loss_tick()
+	place_lamps()
+	place_swords()
+	call_ext(LIB, "byond:AddReservoir")("blood", BLOOD_ROOM, ROOM_DROPLETS_PER_TILE)
+	call_ext(LIB, "byond:AddReservoir")("water", WATER_ROOM, ROOM_DROPLETS_PER_TILE)
+	var/turf/pool_corner = locate(POOL_X1, POOL_Y1, 1)
+	var/obj/pool_surface/surface = new(pool_corner)
+	surface.bottom = new(pool_corner)
+	surface.start_filters()
+	call_ext(LIB, "byond:WavePoolInit")(surface, POOL_ROOM)
+	world.log << "maze: [walls] walls"
+	load_dances()
+	no_configure()
+	spawn() liquid_loop()
+
+// Each tick: players held-key movement, then one step of the simulations. Once a second it measures the ticks that
+// really ran and the native library's time per tick, for the FPS counter.
+var/fps_ticks = 0
+var/fps_native_us = 0
+var/fps_since = 0
+
+proc/liquid_loop()
+	fps_since = world.timeofday
+	while(1)
+		for(var/mob/player/P in players)
+			P.client?.walk_tick()
+			var/moving = world.time - P.last_moved <= 1
+			if(moving && P.dancing)
+				P.stop_dance()
+			P.set_walking(moving)
+			if(P.client?.firing)
+				call_ext(LIB, "byond:FireEmit")(P, P.client.aim_x, P.client.aim_y)
+			if(P.client?.blowing)
+				call_ext(LIB, "byond:FireBlow")(P, P.client.aim_x, P.client.aim_y)
+				P.aim_blower(P.angle_to(P.client.aim_x, P.client.aim_y))
+		fps_native_us += call_ext(LIB, "byond:LiquidStep")(players)
+		call_ext(LIB, "byond:NoStep")(world.time)
+		fps_ticks++
+		var/elapsed = world.timeofday - fps_since
+		if(elapsed >= 10)
+			update_fps(fps_ticks * 10 / elapsed, fps_native_us / fps_ticks / 1000)
+			fps_ticks = 0
+			fps_native_us = 0
+			fps_since = world.timeofday
+		sleep(world.tick_lag)
+
+turf/floor
+	icon = 'icons/floor.png'
+
+// Not opaque: line of sight is ours (fov.cpp), not BYOND's, so it can see through the holes the drill makes.
+turf/wall
+	icon = 'icons/wall.png'
+	density = 1
+
+// A click on the map: the left button drills, the right pours. x, y are world pixels, starting at 1 like pixlocs.
+turf/Click(location, control, params)
+	var/list/p = params2list(params)
+	usr.client?.map_click((x - 1) * 32 + (text2num(p["icon-x"]) || 16), (y - 1) * 32 + (text2num(p["icon-y"]) || 16), p)
+
+// One block of a drilled wall: a mini wall that stays exactly where it is until drilled. The C++ side (dig.cpp) makes
+// these when a wall is first hit, offset into place with step_x/step_y; the 8x8 bounds make BYOND stop the player
+// against just this block.
+obj/wall_block
+	icon = 'icons/block.dmi'
+	icon_state = "15"            // edges on the sides that are open; dig.cpp keeps it up to date
+	density = 1
+	bound_width = 8
+	bound_height = 8
+
+obj/wall_block/Click(location, control, params)
+	var/list/p = params2list(params)
+	usr.client?.map_click((x - 1) * 32 + step_x + (text2num(p["icon-x"]) || 4), (y - 1) * 32 + step_y + (text2num(p["icon-y"]) || 4), p)
+
+// A droplet of particle liquid (water or blood): a real /obj on the map. The C++ side moves it by writing loc, pixel_x
+// and pixel_y (which skips Move(), so it never calls Enter/Exit/Bump), and sets color and alpha: darker and opaque
+// where droplets crowd (the middle of a pond), lighter and fainter at the edge, or a flash colour after a hit.
+// The icon is a soft white blob bigger than the droplets' spacing, so a pond reads as one sheet of liquid.
+obj/droplet
+	icon = 'icons/droplet.png'
+	mouse_opacity = 0            // clicks fall through to the turf
+	animate_movement = NO_STEPS  // its position is exact every tick; a glide would lag it
+
+// A water droplet is a soft blob whose colour and alpha the C++ side sets from the depth of water round it and the
+// waves on its surface: faint near the pond's edge, more opaque and deeper in colour toward the middle, lighter on a
+// crest. Under it, on the edge plane, it carries a solid black disc: together those discs make the pond's shape, which
+// the edge plane's master turns into just a thin line round the pond.
+obj/droplet/water
+	icon = 'icons/droplet_soft.png'
+	plane = WATER_PLANE
+
+obj/droplet/water/var/image/edge
+obj/droplet/water/var/obj/edge_wobble/wobble
+
+obj/droplet/water/New()
+	..()
+	edge = image('icons/droplet_water.png')
+	edge.plane = WATER_EDGE_PLANE
+	edge.color = "#000000"
+	edge.appearance_flags = RESET_COLOR | RESET_ALPHA  // stays solid black whatever the droplet's colour and alpha
+	underlays += edge
+	// The same droplet again over the wading players' lower bodies (its plane is masked by them), with its colour and
+	// depth shading: the water covers a leg exactly where it is, more where it is deep.
+	var/image/over = image(icon)
+	over.plane = WATER_OVER_PLANE
+	overlays += over
+
+// Heated water simmers (particles.cpp calls this when it starts and stops): its piece of the outline swells and
+// shrinks on a sine loop, so the pond's border shakes where it is hot while the water itself stays put. The loop is
+// animate(), run by the client.
+obj/droplet/water/proc/simmer(on)
+	if(world.params["nosimmer"])  // a client-cost experiment
+		return
+	if(on && !wobble)
+		underlays -= edge
+		wobble = new
+		vis_contents += wobble
+	else if(!on && wobble)
+		vis_contents -= wobble
+		wobble = null
+		underlays += edge
+
+obj/edge_wobble
+	icon = 'icons/droplet_water.png'
+	plane = WATER_EDGE_PLANE
+	color = "#000000"
+	mouse_opacity = 0
+	appearance_flags = RESET_COLOR | RESET_ALPHA | KEEP_APART
+	vis_flags = VIS_INHERIT_ID
+
+obj/edge_wobble/New()
+	..()
+	// A sine in size, with a small sideways sway a quarter period out of step: the edge rolls rather than pulses.
+	var/t = rand(18, 30) / 10
+	var/big = matrix(1.3, 0, 0, 0, 1.3, 0)
+	var/small = matrix(0.8, 0, 0, 0, 0.8, 0)
+	animate(src, transform = big, time = t, loop = -1, easing = SINE_EASING)
+	animate(transform = small, time = t * 2, easing = SINE_EASING)
+	animate(transform = null, time = t, easing = SINE_EASING)
+	var/dx = pick(-1, 1)
+	animate(src, pixel_x = dx, pixel_y = -dx, time = t, loop = -1, easing = SINE_EASING, flags = ANIMATION_PARALLEL)
+	animate(pixel_x = -dx, pixel_y = dx, time = t * 2, easing = SINE_EASING)
+	animate(pixel_x = 0, pixel_y = 0, time = t, easing = SINE_EASING)
+
+// A bubble rising in heated liquid: particles.cpp keeps a ring of these and calls pop() on the next one where a bubble
+// should be (pixel offsets from its tile, the liquid's vapour colour): a ring grows, wobbles and pops. The client plays
+// it; the object is reused for a later bubble, never deleted.
+obj/bubble
+	icon = 'icons/bubble.png'
+	plane = BLOOD_PLANE
+	layer = 10
+	alpha = 0
+	mouse_opacity = 0
+	animate_movement = NO_STEPS
+
+obj/bubble/proc/pop(px, py, c)
+	if(world.params["nobubbles"])  // a client-cost experiment
+		return
+	pixel_x = px
+	pixel_y = py
+	color = c
+	var/size = rand(6, 11) / 10
+	var/grow = rand(4, 8)
+	transform = matrix(0.2, 0, 0, 0, 0.2, 0)
+	alpha = 0
+	animate(src, transform = matrix(size, 0, 0, 0, size * 0.9, 0), alpha = 230, time = grow, easing = SINE_EASING)
+	animate(transform = matrix(size * 0.92, 0, 0, 0, size, 0), time = 2, easing = SINE_EASING)
+	animate(transform = matrix(size * 1.5, 0, 0, 0, size * 1.5, 0), alpha = 0, time = 1.5, easing = QUAD_EASING | EASE_OUT)
+
+obj/droplet/blood
+	icon = 'icons/droplet_blood.png'  // 16x16: a small droplet, so pools read as blood rather than blobs
+	plane = BLOOD_PLANE
+
+// The water's edge line: the edge plane holds the pond's shape in solid black. Its master outlines that shape in white,
+// then a colour filter sets every pixel's alpha from its red channel and its colour to a pale blue: the black shape
+// goes fully transparent and only the white outline is left. Each player's client gets one in its screen.
+obj/plane_master/water_edge
+	appearance_flags = PLANE_MASTER
+	plane = WATER_EDGE_PLANE
+	screen_loc = "1,1"
+	alpha = 220
+
+obj/plane_master/water_edge/New()
+	..()
+	filters += filter(type = "outline", size = 1, color = "#ffffff")
+	// Colour matrix rows: what red, green, blue and alpha in each give to red, green, blue and alpha out, then a constant.
+	filters += filter(type = "color", color = list(0,0,0,1, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0.87,0.95,1,0))
+
+// One tile's turf water. The C++ side sets alpha from the depth and color from how fast it flows.
+obj/water
+	icon = 'icons/water.png'
+	layer = TURF_LAYER + 0.1
+	alpha = 0
+	mouse_opacity = 0
+
+// A spring that lets out SOURCE_VOLUME of turf water and dries up. The C++ side tells it how full it is.
+obj/water_source
+	icon = 'icons/source.png'
+	layer = TURF_LAYER + 0.2
+	mouse_opacity = 0
+
+obj/water_source/proc/set_fill(fraction)
+	var/matrix/M = matrix()
+	M.Scale(0.3 + 0.7 * fraction)
+	animate(src, transform = M, time = 3)
+
+obj/water_source/proc/dry_up()
+	animate(src, alpha = 0, time = 5)
+	spawn(5)
+		del src
+
+// The wave pool: one big image of the pool floor under everything, and one of the see-through surface over a player's
+// lower half, both bent by the same filters. The C++ side (waves.cpp) calls ripple() as players move through it.
+obj/pool_bottom
+	icon = 'icons/pool_bottom.png'
+	layer = TURF_LAYER + 0.05
+	mouse_opacity = 0
+
+obj/pool_surface
+	icon = 'icons/pool_surface.png'
+	plane = PLAYER_PLANE         // with the players, between their halves
+	layer = SURFACE_LAYER
+	mouse_opacity = 0
+	var/obj/pool_bottom/bottom
+
+// Idle waves, from the DM reference's wave filter example: POOL_WAVES waves of random direction, a period of 10 to 30
+// px and 0.5 to 3 px of distortion, each phase animated round forever. Then POOL_RIPPLES ripple filters at rest
+// (size 0) for ripple() to reuse. The floor gets the same filters, weaker, as if seen through the moving surface.
+obj/pool_surface/proc/start_filters()
+	var/X, Y, rsq
+	for(var/i in 1 to POOL_WAVES)
+		do
+			X = 60 * rand() - 30
+			Y = 60 * rand() - 30
+			rsq = X * X + Y * Y
+		while(rsq < 100 || rsq > 900)
+		var/size = rand() * 2.5 + 0.5
+		var/offset = rand()
+		var/period = rand() * 20 + 10
+		for(var/atom/A in list(src, bottom))
+			A.filters += filter(type = "wave", x = X, y = Y, size = A == src ? size : size * 0.6, offset = offset)
+			var/f = A.filters[A.filters.len]
+			animate(f, offset = offset, time = 0, loop = -1, flags = ANIMATION_PARALLEL)
+			animate(offset = offset - 1, time = period)
+	for(var/i in 1 to POOL_RIPPLES)
+		for(var/atom/A in list(src, bottom))
+			A.filters += filter(type = "ripple", size = 0, repeat = POOL_REPEAT, radius = 0, falloff = 1)
+
+// Restarts ripple filter `slot` at x, y (px from the pool's centre), growing to radius while its size falls to 0.
+obj/pool_surface/proc/ripple(slot, x, y, size, radius, time)
+	for(var/atom/A in list(src, bottom))
+		var/f = A.filters[POOL_WAVES + slot]
+		animate(f, x = x, y = y, radius = 0, size = A == src ? size : size * 0.6, time = 0)
+		animate(radius = radius, size = 0, time = time)
+
+// A player is a human body of separate limbs (see /obj/limb). The mob itself has no icon.
+mob/player
+	plane = PLAYER_UPPER_PLANE   // over both liquids; the mob itself draws only its health text (the limbs set their own)
+	appearance_flags = PIXEL_SCALE  // scaled up (dancing), its pixels stay sharp instead of being smoothed
+	density = 1
+	bound_x = 6                  // a 20x20 box in the middle of the sprite
+	bound_y = 6
+	bound_width = 20
+	bound_height = 20
+	step_size = PLAYER_SPEED
+	glide_size = PLAYER_SPEED    // a step slides exactly one tick
+	var/water_drag = 0           // 0..1, written by the C++ side: from blood waded through and sticky water clinging
+
+
+mob/player/var/list/limbs   // limb name -> its /obj/limb: each part of the body, to move or animate on its own
+mob/player/var/hair = "bald"  // the hairstyle: a state of icons/hair.dmi and icons/hair_hd.dmi, or "bald"
+
+// The hairstyles Change-hair offers: the short ones among the source sprite set's head-hair styles (all of them are in
+// icons/hair.dmi; tools/build_body.py builds it).
+var/list/short_hair = list("bald", "Bald_Spot", "Hooligan", "Just", "Randy", "Ricky", "Vlad", "arthur", "female_dyke",
+	"forelock", "hair_a", "hair_buzz", "hair_buzzcut", "hair_c", "hair_cia", "hair_combover", "hair_crewcut",
+	"hair_devilock", "hair_edge", "hair_f", "hair_gelled", "hair_halfbang", "hair_halfbang_alt", "hair_jensen",
+	"hair_mulder", "hair_noble", "hair_pa", "hair_parted", "hair_pompadour", "hair_quiff", "hair_sargeant",
+	"hair_skinhead", "hair_smart", "hair_spikey", "john", "shelby", "monk")
+
+mob/player/verb/change_hair()
+	set name = "Change-hair"
+	var/style = input("Pick a hairstyle", "Change-hair", hair) as null|anything in short_hair
+	if(!style)
+		return
+	hair = style
+	wear_hair(limbs["hair"], 'icons/hair.dmi')
+	for(var/image/no/piece/P in no_images)
+		if(P.part == "hair")
+			wear_hair(P, 'icons/hair_hd.dmi')
+
+// Shows the player's hairstyle on a hair part (a limb or a NO. piece) from `hair_icon`. Bald takes the icon away:
+// an icon_state an icon lacks can show another of its states instead of nothing.
+mob/player/proc/wear_hair(atom_or_image, hair_icon)
+	var/datum/D = atom_or_image
+	D:icon = hair == "bald" ? null : hair_icon
+	D:icon_state = hair == "bald" ? null : hair
+mob/player/var/walking = FALSE
+mob/player/var/last_moved = -1
+
+mob/player/New()
+	..()
+	build_body()
+
+// The body's parts: icon state (icons/body.dmi: the human sprite of the source sprite set, facing the viewer so the
+// character's right is on the viewer's left, its legs split at the knee into thigh and calf), layer, the joint it
+// turns about (icon pixels, y up), and the part whose turn it follows. tools/convert_dance.py uses the same joints. The legs, calves and feet are under the wave pool's surface and the rest over it, so in the pool
+// the waterline is at the waist.
+var/list/body_parts = list(
+	"r_leg"  = list(MOB_LAYER,        13,   11, null),
+	"l_leg"  = list(MOB_LAYER,        18,   11, null),
+	"r_calf" = list(MOB_LAYER,        13,   11, "r_leg"),
+	"l_calf" = list(MOB_LAYER,        18,   11, "l_leg"),
+	"r_foot" = list(MOB_LAYER,        13,   11, "r_leg"),
+	"l_foot" = list(MOB_LAYER,        18,   11, "l_leg"),
+	"groin"  = list(MOB_LAYER + 0.02, 15.5, 11, null),
+	"chest"  = list(MOB_LAYER + 1,    15.5, 11, null),
+	"head"   = list(MOB_LAYER + 1.02, 15.5, 22, null),
+	"r_arm"  = list(MOB_LAYER + 1.01, 9,    21, null),
+	"l_arm"  = list(MOB_LAYER + 1.01, 22,   21, null),
+	"r_hand" = list(MOB_LAYER + 1.03, 9,    21, "r_arm"),
+	"l_hand" = list(MOB_LAYER + 1.03, 22,   21, "l_arm"),
+	"hair"    = list(MOB_LAYER + 1.035, 15.5, 22, "head"),  // icons/hair.dmi, the player's style (none when bald)
+	"glasses" = list(MOB_LAYER + 1.04, 15.5, 22, "head"))  // icons/glasses.png; see /obj/limb/var/hires
+
+// The parts drawn under water a player wades in (WATER_OVER_PLANE); the rest are drawn over it.
+var/list/lower_body = list("r_leg", "l_leg", "r_calf", "l_calf", "r_foot", "l_foot", "groin")
+
+// One part of a player's body, drawn with them through vis_contents.
+obj/limb
+	icon = 'icons/body.dmi'
+	plane = PLAYER_PLANE
+	appearance_flags = PIXEL_SCALE
+	vis_flags = VIS_INHERIT_ID  // a click on a limb is a click on the player
+	var/pivot_x = 16            // the joint it turns about, in icon pixels from the bottom-left
+	var/pivot_y = 16
+	var/follows                 // the name of the part whose turn it shares (a hand its arm, a calf its leg), or null
+	var/hires = 1               // the glasses' icon is drawn at 4x the sprite's resolution, for thinner lines
+
+// A transform for this part from one meant for a 32x32 sprite part (null: none). A hires icon is first scaled down
+// to the sprite's size: an icon of size S turns about its own centre (S/2), so after scaling by 1/hires its content
+// sits (S/2 - 16) px up and right of where a 32x32 part's would; the part's transform goes between the two steps.
+obj/limb/proc/fit(matrix/M)
+	return hires == 1 ? M : fit_matrix(M, hires, 0, 0)
+
+// fit() for any icon `hires` times the sprite's size whose bottom-left is drawn (off_x, off_y) px from the sprite's:
+// scaled by 1/hires about its own centre, (off + 16 * hires) from the sprite's corner, then moved to the sprite's
+// centre (16), with M (in sprite terms) between the two.
+proc/fit_matrix(matrix/M, hires, off_x, off_y)
+	var/matrix/F = matrix(1 / hires, 0, 0, 0, 1 / hires, 0)
+	if(M)
+		F = F * M
+	F.Translate(16 - (off_x + 16 * hires), 16 - (off_y + 16 * hires))
+	return F
+
+mob/player/proc/build_body()
+	limbs = list()
+	for(var/name in body_parts)
+		var/list/info = body_parts[name]
+		var/obj/limb/L = new
+		L.icon_state = name
+		L.name = name
+		if(name == "glasses")    // single-pixel rims at the sprite's size; the 4x ones while dancing (start_dance)
+			L.icon = 'icons/glasses_small.png'
+			L.icon_state = null
+		else
+			// Drawn as one image with the blood on it (its vis_contents), then transformed, so the blood swings,
+			// dances and dents with the limb (a child alone turns about its own centre and stays put).
+			L.appearance_flags |= KEEP_TOGETHER
+		if(name == "hair")
+			wear_hair(L, 'icons/hair.dmi')
+		L.layer = info[1]
+		if(!(name in lower_body))
+			L.plane = PLAYER_UPPER_PLANE
+		L.pivot_x = info[2]
+		L.pivot_y = info[3]
+		L.follows = info[4]
+		limbs[name] = L
+		vis_contents += L
+
+// A turn of `angle` degrees (clockwise) about a limb's joint. A transform turns about the icon's centre (16, 16), so
+// the joint is moved there, turned about, and moved back.
+mob/player/proc/limb_turn(obj/limb/L, angle)
+	var/obj/limb/joint = L.follows ? limbs[L.follows] : L
+	var/matrix/M = matrix()
+	M.Translate(16 - joint.pivot_x, 16 - joint.pivot_y)
+	M.Turn(angle)
+	M.Translate(joint.pivot_x - 16, joint.pivot_y - 16)
+	return M
+
+// Turns a part, and the parts that follow it, to `angle`: at once, or animated over `time` deciseconds.
+mob/player/proc/pose(name, angle, time = 0)
+	for(var/part in limbs)
+		var/obj/limb/L = limbs[part]
+		if(part == name || L.follows == name)
+			animate(L, transform = L.fit(limb_turn(L, angle)), time = time)
+
+// Walking: the legs swing from the hips and the arms the other way from the shoulders, looped while the player moves.
+#define LEG_SWING 20
+#define ARM_SWING 15
+#define SWING_TIME 2.5
+
+mob/player/proc/set_walking(on)
+	if(on == walking || dancing)
+		return
+	walking = on
+	var/list/swings = list("r_leg" = LEG_SWING, "l_leg" = -LEG_SWING, "r_arm" = -ARM_SWING, "l_arm" = ARM_SWING)
+	for(var/part in limbs)
+		var/obj/limb/L = limbs[part]
+		var/root = L.follows || part
+		if(!(root in swings))
+			continue
+		if(!on)
+			animate(L, transform = null, time = 2)
+			continue
+		// Forward, back through the middle, back, and through the middle again: a loop with no pause in it.
+		var/angle = swings[root]
+		animate(L, transform = limb_turn(L, angle), time = SWING_TIME, loop = -1)
+		animate(transform = null, time = SWING_TIME)
+		animate(transform = limb_turn(L, -angle), time = SWING_TIME)
+		animate(transform = null, time = SWING_TIME)
+
+// The angle from the player's centre to world pixel (px, py), in degrees anticlockwise from east.
+mob/player/proc/angle_to(px, py)
+	var/pixloc/c = bound_pixloc(src, 0)
+	if(!c || (px == c.x && py == c.y))
+		return 0
+	return arctan(px - c.x, py - c.y)
+
+// The drill's beam, from the player's centre `length` px toward the click: a line icon stretched to length, moved so
+// it starts at the centre, turned to the angle, then faded out. Brighter when it hit a wall.
+mob/player/proc/drill_beam(angle, length, hit)
+	var/pixloc/c = bound_pixloc(src, 0)
+	if(!c)
+		return
+	var/tx = round((c.x - 1) / 32) + 1, ty = round((c.y - 1) / 32) + 1
+	var/obj/beam/B = new(locate(tx, ty, z))
+	B.pixel_x = c.x - 1 - (tx - 1) * 32 - 16
+	B.pixel_y = c.y - 1 - (ty - 1) * 32 - 16
+	var/matrix/M = matrix()
+	M.Scale(length / 32, hit ? 1 : 0.6)
+	M.Translate(length / 2, 0)
+	M.Turn(-angle)
+	B.transform = M
+	B.alpha = hit ? 255 : 120
+	animate(B, alpha = 0, time = 2)
+	spawn(2)
+		del B
+
+obj/beam
+	icon = 'icons/beam.png'
+	plane = PLAYER_PLANE
+	layer = MOB_LAYER + 2
+	mouse_opacity = 0
+	animate_movement = NO_STEPS
+
+// Field of view: the C++ side (fov.cpp) works out what this player can see and calls this for each tile it needs to
+// darken, then sets the image's alpha. Only this player's client is shown it.
+mob/player/proc/fov_image(x, y)
+	if(!client)
+		return null
+	var/image/I = image('icons/dark.png', locate(x, y, 1), layer = FOV_LAYER)
+	I.plane = FOV_PLANE
+	I.mouse_opacity = 0
+	client.images += I
+	return I
+
+mob/player/Login()
+	loc = world.params["scene"] == "boil" ? locate(MAP_SIZE - 3, CENTER, 1) : locate(CENTER, CENTER, 1)
+	..()
+	if(world.params["selftest"] == "light" && !verbs_tested)
+		verbs_tested = TRUE
+		spawn(30) light_selftest(src)
+	if(world.params["selftest"] == "wade" && !verbs_tested)  // stands at the water room's edge for a look at wading
+		verbs_tested = TRUE
+		spawn(20)
+			go_water()
+			step_x = 0
+			loc = locate(MAP_SIZE - 4, CENTER, 1)
+			step_x = -6
+			sleep(25)
+			world.log << "wade: SHOT"
+	if(world.params["selftest"] == "verbs" && !verbs_tested)
+		verbs_tested = TRUE
+		spawn(30) verb_selftest(src)
+	if(world.params["simplefire"])  // a perf test of the Simple-fire option
+		see_invisible = 0
+	add_blood_body(src)
+	client.setup_screen()
+	// A client that was another mob (a respawn) still holds that mob's field-of-view darkness: fov.cpp let go of it
+	// when that mob stopped being a player, but the client keeps drawing it, frozen at what the old body could see,
+	// over this one's own. It goes before this mob's is made.
+	for(var/image/I in client.images)
+		if(I.plane == FOV_PLANE)
+			client.images -= I
+	vis_contents += new /obj/player_glow
+	players |= src
+	src << "Native library: [call_ext(LIB, "byond:Version")()]"
+	src << "WASD or the arrow keys walk. Hold the left button to fire the flamethrower toward the mouse."
+	src << "Extinguish puts every fire out."
+	src << "Fire boils water and blood: about 4 seconds in the flames and a droplet turns to vapour in its liquid's colour."
+	src << "<b>Health is over everyone's head.</b> Other players' bullets, cuts, blows and fire hurt you; your own fire never does. Walk over a sword (spawn room) to pick it up: your cuts can then take limbs off. Dead? Respawn comes back as a new person."
+	src << "Middle-click shoots a bullet toward the mouse. Right-click someone (another player or the test dummy) from close by to cut them where the mouse is; with a sword, hold the right button and drag to slash along a line. Ctrl+left-click strikes them (blunt). Respawn-dummy brings a fresh dummy."
+	src << "Shift+left-click in any direction to drill the first wall that way, up to 3 tiles off."
+	src << "Shift+right-click pours: water or blood droplets (shift+right-drag keeps pouring), or a turf-water source. Not while you hold a sword: then the right button only cuts."
+	src << "Switch-liquid cycles water droplets, blood droplets and turf water. Clear-water removes all of it; the blood room (left) and water room (right) refill."
+	src << "Blood slows you down. Toggle-sticky makes water droplets cling to you and slow you too; blood never clings."
+	src << "Toggle-collisions makes droplets flash on a hit. Set-color recolours a liquid."
+	src << "The room below this one is a wave pool: walk through it to make waves."
+	src << "Go-spawn, Go-blood-room, Go-water-room and Go-wave-pool teleport you to each room."
+	src << "Dance plays a random dance with music; press it again or walk to stop. NO shows the NO. screen; press it again to close it."
+
+mob/player/Logout()
+	players -= src
+	if(!dead)  // a dead body stays, with its blood (a corpse); a living player who leaves takes theirs
+		remove_blood_body(src)
+	..()
+
+mob/player/Stat()
+	stat("Pouring", client?.water_mode)
+	stat("Water", call_ext(LIB, "byond:LiquidStats")())
+	stat("Collision colours", show_collisions ? "on" : "off")
+	stat("Sticky water", sticky_water ? "on" : "off")
+	stat("Drag", "[round(water_drag * 100)]%")
+	stat("Lighting", call_ext(LIB, "byond:LightStats")())
+	stat("Fire", call_ext(LIB, "byond:FireStats")())
+	stat("Health", "[round(health)] / [MAX_HEALTH][dead ? " (dead)" : ""], blood [round(call_ext(LIB, "byond:BloodVolume")(src))] ml")
+	stat("Blood", call_ext(LIB, "byond:BloodStats")())
+	stat("Native profile", call_ext(LIB, "byond:Profile")())
+	stat("Server CPU", "[round(world.cpu)]% (tick usage [round(world.tick_usage)]%)")
+
+mob/player/verb/switch_liquid()
+	set name = "Switch-liquid"
+	switch(client.water_mode)
+		if("water")
+			client.water_mode = "blood"
+		if("blood")
+			client.water_mode = "turf"
+		else
+			client.water_mode = "water"
+	src << "Pouring [client.water_mode == "turf" ? "turf water" : "[client.water_mode] droplets"]."
+
+mob/player/verb/set_color()
+	set name = "Set-color"
+	var/liquid = input("Which liquid?", "Set-color") as null|anything in list("water", "blood", "turf")
+	if(!liquid)
+		return
+	var/color = input("Colour for [liquid == "turf" ? "turf water" : "[liquid] droplets"]", "Set-color") as null|color
+	if(color)
+		call_ext(LIB, "byond:SetColor")(liquid, color)
+
+
+mob/player/verb/clear_water()
+	set name = "Clear-water"
+	call_ext(LIB, "byond:LiquidClear")()
+
+var/show_collisions = FALSE
+var/sticky_water = FALSE
+
+mob/player/verb/toggle_collisions()
+	set name = "Toggle-collisions"
+	show_collisions = !show_collisions
+	call_ext(LIB, "byond:SetOption")("collisions", show_collisions)
+	src << "Collision colours [show_collisions ? "on" : "off"]."
+
+mob/player/verb/toggle_sticky()
+	set name = "Toggle-sticky"
+	sticky_water = !sticky_water
+	call_ext(LIB, "byond:SetOption")("sticky", sticky_water)
+	src << "Sticky water [sticky_water ? "on" : "off"]."
+
+client
+	show_popup_menus = FALSE    // right-clicks go to Click() and MouseDrag() instead of opening a menu
+	// WASD as held keys: the press and the release each run a verb, so the server knows what is held every tick.
+	script = {"macro
+	W
+		return "key-down W"
+	W+UP
+		return "key-up W"
+	A
+		return "key-down A"
+	A+UP
+		return "key-up A"
+	S
+		return "key-down S"
+	S+UP
+		return "key-up S"
+	D
+		return "key-down D"
+	D+UP
+		return "key-up D"
+"}
+	var/list/held = list()      // WASD keys held now
+	var/water_mode = "water"     // "water" or "blood" droplets, or "turf" water
+	var/last_drag = -1
+
+client/verb/key_down(k as text)
+	set name = "key-down"
+	set hidden = TRUE
+	set instant = TRUE
+	held[k] = TRUE
+
+client/verb/key_up(k as text)
+	set name = "key-up"
+	set hidden = TRUE
+	set instant = TRUE
+	held -= k
+
+// The player's speed this tick: PLAYER_SPEED pixels, less in blood or clinging water. The glide is set to match, so
+// the client slides each step over exactly one tick.
+client/proc/speed()
+	var/speed = PLAYER_SPEED
+	var/mob/player/P = mob
+	if(istype(P))
+		speed = max(1, round(speed * (1 - MAX_DRAG_SLOWDOWN * P.water_drag)))
+	mob.glide_size = speed
+	if(istype(P))
+		P.last_moved = world.time
+	return speed
+
+// WASD: one step along each axis per tick (so a wall stops one axis and the player slides along it), at 0.7x on a
+// diagonal so it is no faster than straight.
+client/proc/walk_tick()
+	var/mob/player/me = mob
+	if(istype(me) && me.dead)
+		return
+	var/dx = (held["D"] ? 1 : 0) - (held["A"] ? 1 : 0)
+	var/dy = (held["W"] ? 1 : 0) - (held["S"] ? 1 : 0)
+	if(!dx && !dy)
+		return
+	var/s = speed()
+	if(dx && dy)
+		s = max(1, round(s * 0.71))
+	if(dx)
+		step(mob, dx > 0 ? EAST : WEST, s)
+	if(dy)
+		step(mob, dy > 0 ? NORTH : SOUTH, s)
+
+// The arrow keys: the client's own held-key movement calls this once a tick per held key.
+client/Move(loc, dir)
+	return step(mob, dir, speed())
+
+client/proc/map_click(px, py, list/p)
+	if(p["right"] && p["shift"] && !holds_sword())
+		pour(locate(round((px - 1) / 32) + 1, round((py - 1) / 32) + 1, 1), px, py, TRUE)
+	else if(p["left"] && p["shift"])
+		var/mob/player/P = mob
+		if(!istype(P))
+			return
+		var/angle = P.angle_to(px, py)
+		var/list/r = call_ext(LIB, "byond:Dig")(P, px, py)
+		if(islist(r))
+			P.drill_beam(angle, r[1], r[2] > 0)
+
+
+// A right-drag keeps pouring droplets where the mouse is.
+client/MouseDrag(src_object, over_object, src_location, over_location, src_control, over_control, params)
+	var/list/p = params2list(params)
+	if(slashing && p["right"])
+		drag_slash(p)
+		return
+	if(p["left"])  // the flamethrower: follow the mouse
+		aim_at(p)
+		return
+	if(!p["right"] || !p["shift"] || holds_sword() || world.time == last_drag)  // shift+right-drag pours, at most once a tick
+		return
+	last_drag = world.time
+	var/turf/T = isturf(over_object) ? over_object : over_location
+	if(isturf(T))
+		pour(T, (T.x - 1) * 32 + (text2num(p["icon-x"]) || 16), (T.y - 1) * 32 + (text2num(p["icon-y"]) || 16), FALSE)
+
+// Droplets (water or blood) at world pixel px, py: a burst on a click, a few a tick on a drag.
+// Turf water: a click places a source; dragging does nothing, so water only ever comes from sources.
+client/proc/pour(turf/T, px, py, clicked)
+	if(!T || T.density)
+		return
+	if(water_mode != "turf")
+		call_ext(LIB, "byond:PourParticles")(water_mode, px - 0.5, py - 0.5, clicked ? CLICK_DROPLETS : DRAG_DROPLETS)
+	else if(clicked)
+		var/obj/water_source/S = new(T)
+		call_ext(LIB, "byond:AddSource")(S, SOURCE_VOLUME)
+
+// Teleports, one per room; they show as buttons in the Commands tab. A jump this long is not a glide, so the water
+// side sees no motion and nothing is pushed.
+mob/player/proc/go_to(x, y, room)
+	loc = locate(x, y, 1)
+	step_x = 0
+	step_y = 0
+	src << "You are in the [room]."
+
+mob/player/verb/go_spawn()
+	set name = "Go-spawn"
+	go_to(CENTER, CENTER, "spawn room")
+
+mob/player/verb/go_blood()
+	set name = "Go-blood-room"
+	go_to(4, CENTER, "blood room")
+
+mob/player/verb/go_water()
+	set name = "Go-water-room"
+	go_to(MAP_SIZE - 3, CENTER, "water room")
+
+mob/player/verb/go_pool()
+	set name = "Go-wave-pool"
+	go_to(CENTER, POOL_Y1 + 4, "wave pool")
+
+// --- Dancing ---
+// Dances are converted from Garry's Mod animations by tools/convert_dance.py into dances/*.json: per step, a matrix for
+// each body part. The Dance button plays a random one on the player's limbs, looped, with the song.
+#define DANCE_SONG media("sounds/song.ogg")
+#define DANCE_CHANNEL 7
+#define DANCE_HEARING 10          // tiles: players this close hear a dancer's song
+#define DANCE_SCALE 8             // a dancer is drawn this much bigger, about the centre of their tile, pixels kept sharp
+#define DANCE_TINT "#3a64ff"      // the blurred background is tinted this blue
+#define DANCE_RINGS 3             // rings of white circles spinning behind a dancer
+#define RING_STEPS_PER_TURN 4     // a ring turns once every this many dance steps (90 degrees a step)
+// Longer dances play faster: speed = DANCE_SPEED * sqrt(length / DANCE_REF_LENGTH), held between DANCE_MIN_SPEED and
+// DANCE_MAX_SPEED. The reference is Gangnam Style (15.5 s), which so plays at DANCE_SPEED; one four times as long plays
+// twice as fast.
+#define DANCE_SPEED 1.5
+#define DANCE_REF_LENGTH 155      // deciseconds
+#define DANCE_MIN_SPEED 0.75
+#define DANCE_MAX_SPEED 4
+#define DANCE_BLUR 3              // px: how much the dancer's background blurs
+
+var/list/dances = list()          // the dance files picked from; one is read only when it is picked
+
+// Which animations count as dances: the Rampage Edit Death Screen addon's own rule (lua/autorun/rampage_edit.lua,
+// ScanEmotes): a name containing one of these words, and none of the blacklisted ones, case aside. Its user settings
+// can disable some, but by default none are. Every ActMod animation is converted in dances/; this picks the dances.
+var/list/dance_keywords = list("dance", "muscle", "robot", "fortnite", "floss", "groove", "boogie", "shuffle", "taunt", "actmod")
+var/list/dance_blacklist = list("zombie", "cower", "reload", "death", "ragdoll")
+
+proc/is_dance(name)
+	name = lowertext(name)
+	for(var/w in dance_blacklist)
+		if(findtext(name, w))
+			return FALSE
+	for(var/w in dance_keywords)
+		if(findtext(name, w))
+			return TRUE
+	return FALSE
+
+proc/load_dances()
+	var/total = 0
+	for(var/f in flist("dances/"))
+		if(copytext(f, -5) != ".json")
+			continue
+		total++
+		if(is_dance(copytext(f, 1, -5)))
+			dances += "dances/[f]"
+	world.log << "dances: [length(dances)] of [total] animations pass the death screen's dance filter"
+
+// A dance file: list("name", "step" (deciseconds per step), "frames" (per step, a matrix for each body part)).
+proc/read_dance(path)
+	var/list/D = json_decode(file2text(path))
+	return islist(D) && length(D["frames"]) ? D : null
+
+mob/player/var/list/dancing   // the dance playing, or null
+
+mob/player/verb/dance()
+	set name = "Dance"
+	if(dancing)
+		stop_dance()
+		return
+	if(!length(dances))
+		src << "No dances are installed (dances/*.json)."
+		return
+	var/list/D = read_dance(pick(dances))
+	if(!D)
+		src << "That dance could not be read."
+		return
+	start_dance(D)
+
+mob/player/proc/start_dance(list/D)
+	set_walking(FALSE)
+	dancing = D
+	var/list/frames = D["frames"]
+	var/dance_length = D["step"] * length(D["frames"])
+	var/speed = clamp(DANCE_SPEED * sqrt(dance_length / DANCE_REF_LENGTH), DANCE_MIN_SPEED, DANCE_MAX_SPEED)
+	var/step = D["step"] / speed
+	// The limbs dance at their own size: everyone sees the dancer dance. Only the dancer's own screen shows them big
+	// (show_dance_view), along with the rings, the blur and the tint.
+	for(var/part in limbs)
+		var/obj/limb/L = limbs[part]
+		var/key = frames[1][part] ? part : L.follows  // the glasses are not in the dance files: they go with the head
+		var/list/m = frames[1][key]
+		animate(L, transform = L.fit(matrix(m[1], m[2], m[3], m[4], m[5], m[6])), time = 2, loop = -1)
+		for(var/i in 2 to length(frames))
+			m = frames[i][key]
+			animate(transform = L.fit(matrix(m[1], m[2], m[3], m[4], m[5], m[6])), time = step)
+	show_dance_view(TRUE)
+	start_rings(step)
+	client?.blur_background(TRUE)
+	var/sound/S = DANCE_SONG && sound(DANCE_SONG, repeat = TRUE, channel = DANCE_CHANNEL, volume = 100)
+	for(var/mob/player/M in players)
+		if(get_dist(M, src) <= DANCE_HEARING)
+			M << S
+	src << "Dancing: [D["name"]] ([round(dance_length / 10, 0.1)] s at [round(speed, 0.01)]x). Press Dance again or walk to stop."
+
+mob/player/proc/stop_dance()
+	dancing = null
+	if(client)
+		client.images -= dance_rings
+	dance_rings = null
+	show_dance_view(FALSE)
+	client?.blur_background(FALSE)
+	for(var/part in limbs)
+		var/obj/limb/L = limbs[part]
+		animate(L, transform = null, time = 2)
+	var/sound/S = sound(null, channel = DANCE_CHANNEL)
+	for(var/mob/player/M in players)
+		if(get_dist(M, src) <= DANCE_HEARING)
+			M << S
+
+// The background planes (floor and walls, water and blood) each get a plane master on this client, so a dance can blur
+// everything behind the players. The water edge plane has its own master already (/obj/plane_master/water_edge).
+obj/plane_master/background
+	appearance_flags = PLANE_MASTER
+	screen_loc = "1,1"
+
+client/var/list/background_masters = list()
+
+client/proc/add_background_masters()
+	for(var/p in list(0, WATER_PLANE, BLOOD_PLANE))
+		var/obj/plane_master/background/M = new
+		M.plane = p
+		screen += M
+		background_masters += M
+	for(var/obj/plane_master/water_edge/E in screen)
+		background_masters += E
+
+// Fades a blur and the blue tint in over everything behind the players while dancing; takes them away at once after.
+client/proc/blur_background(on)
+	for(var/obj/plane_master/M in background_masters)
+		var/dm_filter/f = null
+		for(var/dm_filter/x in M.filters)
+			if(x.type == "blur")
+				f = x
+		if(!on)
+			// The dance is over: no blur and no tint, at once. Any animation still running on the master is stopped
+			// first, or it would carry on to its end colour.
+			animate(M)
+			M.color = null
+			if(f)
+				M.filters -= f
+			continue
+		if(!f)
+			M.filters += filter(type = "blur", size = 0)
+			f = M.filters[M.filters.len]
+		animate(f, size = DANCE_BLUR, time = 3)
+		animate(M, color = DANCE_TINT, time = 3, flags = ANIMATION_PARALLEL)
+
+// Rings of white circles spinning behind a dancer, shown only to the dancer (images): each a 64x64 ring of 8 circles,
+// scaled up and centred on them, the rings turning in alternate directions, a quarter turn per dance step.
+mob/player/var/list/dance_rings
+
+mob/player/proc/start_rings(step)
+	dance_rings = list()
+	var/pixloc/c = bound_pixloc(src, 0)
+	if(!c || !client)
+		return
+	var/tx = round((c.x - 1) / 32) + 1, ty = round((c.y - 1) / 32) + 1
+	for(var/i in 1 to DANCE_RINGS)
+		var/image/R = image('icons/dance_ring.png', locate(tx, ty, z), layer = MOB_LAYER - 0.5)
+		R.plane = PLAYER_PLANE     // over the blurred background, under the dancer
+		R.alpha = 220
+		R.appearance_flags = PIXEL_SCALE
+		R.mouse_opacity = 0
+		// Centre the 64x64 icon (drawn from the tile's bottom-left corner) on the dancer's centre.
+		R.pixel_x = c.x - 1 - (tx - 1) * 32 - 32
+		R.pixel_y = c.y - 1 - (ty - 1) * 32 - 32
+		var/scale = 1.5 + i * 1.2
+		var/turn = (i % 2 ? 90 : -90)
+		var/matrix/M = matrix()
+		M.Scale(scale)
+		animate(R, transform = M, time = 0, loop = -1)
+		for(var/k in 1 to 4)
+			var/matrix/T = matrix()
+			T.Scale(scale)
+			T.Turn(turn * k)
+			animate(transform = T, time = step * RING_STEPS_PER_TURN / 4)
+		dance_rings += R
+	client.images += dance_rings
+
+// What only the dancer sees of themselves: their limbs again (the same objects, so the same dance) on a screen object
+// in the middle of their view, scaled DANCE_SCALE times. Drawn as one image then scaled (KEEP_TOGETHER), pixels kept
+// sharp. Everyone else sees the dancer at their own size.
+obj/dance_view
+	screen_loc = "CENTER"
+	plane = PLAYER_PLANE
+	layer = MOB_LAYER + 2
+	appearance_flags = KEEP_TOGETHER | PIXEL_SCALE
+	mouse_opacity = 0
+
+mob/player/proc/show_dance_view(on)
+	if(!client)
+		return
+	for(var/obj/dance_view/V in client.screen)
+		client.screen -= V
+	if(!on)
+		return
+	var/obj/dance_view/V = new
+	for(var/part in limbs)
+		V.vis_contents += limbs[part]
+	V.transform = matrix(DANCE_SCALE, 0, 0, 0, DANCE_SCALE, 0)
+	client.screen += V
+
+// --- The NO. screen ---
+// A button that fills the presser's view with the Space Station 13 Wikipedia article, scrolling slowly down it, and
+// shows their character facing the viewer, coming in at the
+// bottom-right corner: cut off at the hips by the bottom edge, his right arm (the viewer's right) past the right edge.
+// He nods (down and back up, looped) and sways NO_SWAY degrees left on one nod and right on the next; "NO." in red, up
+// and to the left of his head, moves the opposite way to his head. BYOND logos bounce round the white
+// (src/nophys.cpp): off the edges, each other, the text, and him. It plays its song.
+//
+// It is drawn as images on the player, shown only to them (client.images), not as screen objects: the view is centred
+// on the player, so an image on them lands at a fixed place on screen, and the map clips what is past its edge (a
+// screen object reaching past the edge would make BYOND widen the screen with black instead).
+#define NO_SONG media("sounds/no.ogg")
+#define NO_CHANNEL 8
+#define NO_PLANE 20               // over the whole map
+#define NO_ORIGIN 224             // screen px (from the view's bottom-left) where the player's tile, and so an image on
+                                  // them, is drawn from: the middle tile of the 15x15 view
+#define NO_SCALE 18               // the corner character, this many times its size
+#define NO_TIME 3.6               // deciseconds each way of the nod
+#define NO_SWAY 5                 // degrees the character leans left and right, about the hips
+// The chest is squashed down slightly; the head nods: it dips, foreshortens and tilts to the left.
+#define NO_SQUASH 0.95            // the upper body's height at the bottom of the nod (from the waist)
+#define NO_WIDEN 1.02             // and its width
+#define NO_HEAD_SQUASH 0.85       // the head's height: seen from the front, a nod looks like the head getting shorter
+#define NO_HEAD_DIP 1.2           // sprite px the head goes down past the shoulders
+#define NO_HEAD_TILT 5            // degrees the head tilts to the left at the bottom of a nod
+#define NO_TURN_SKEW 18           // degrees of vertical skew (CSS's skewY) on the upper body and head, so he still faces
+                                  // the viewer but reads as turned toward the viewer's left; negative turns him right
+// Where the character is, in screen pixels from the view's bottom-left: his sprite's centre at (400, -18), so the bottom
+// edge cuts him at mid-chest (sprite y 17) and his head and shoulders fill the corner; his right shoulder (sprite x 20)
+// is at the right edge and the arm past it; his hips are below the view and his head's middle (sprite y 25) is
+// (25 - 11) * 18 = 252 px above them.
+#define NO_CENTER_X 400
+#define NO_CENTER_Y -18
+#define NO_HEAD_HEIGHT 252
+// The logos' physics (src/nophys.cpp).
+#define NO_LOGOS 10
+#define NO_LOGO_SPEED 12.6        // px a decisecond, always
+#define NO_LOGO_SPIN 36           // degrees a decisecond (a turn a second)
+#define NO_LOGO_RADIUS 15         // px
+// "NO.": its 240x96 maptext box (screen x 140-380, y 262-358) and, inside it, the letters' box the logos bounce off.
+#define NO_TEXT_X 140
+#define NO_TEXT_Y 262
+#define NO_LETTERS list(195, 278, 325, 342)
+
+image/no
+	plane = NO_PLANE
+	mouse_opacity = 0
+	appearance_flags = PIXEL_SCALE
+
+// These are made with new /image/no/...(null, player): the null icon argument must not clear the type's own icon.
+image/no/New()
+	..()
+	if(!icon)
+		icon = initial(icon)
+
+// The background: the Space Station 13 article on English Wikipedia (en.wikipedia.org/wiki/Space_Station_13, text
+// CC BY-SA), captured with headless Firefox at 1000 px wide and scaled to the view's 480 px. It starts with its top at
+// the top of the view and scrolls down it at NO_WIKI_SPEED, stopping at the end.
+#define NO_WIKI_HEIGHT 2880       // icons/ss13_wiki.png is 480 x this
+#define NO_WIKI_SPEED 1.2         // px a decisecond (12 a second)
+image/no/wiki
+	layer = 1
+	pixel_x = -NO_ORIGIN          // its left edge on the view's
+	pixel_y = 480 - NO_WIKI_HEIGHT - NO_ORIGIN  // its top edge on the view's
+
+image/no/wiki/New()
+	icon = media("icons/ss13_wiki.png")
+	..()
+	var/scroll = NO_WIKI_HEIGHT - 480
+	animate(src, transform = matrix(1, 0, 0, 0, 1, scroll), time = scroll / NO_WIKI_SPEED)
+
+// How far the top of the upper body (y 23) comes down when it squashes from the waist (y 8), in sprite pixels.
+proc/no_drop()
+	return (23 - 8) * (1 - NO_SQUASH)
+
+// How far the head moves on screen, leaning by `lean` degrees (clockwise) about the hips and at the bottom of a nod.
+proc/no_head_shift(lean)
+	var/matrix/M = matrix(1, 0, sin(lean) * NO_HEAD_HEIGHT, 0, 1, (cos(lean) - 1) * NO_HEAD_HEIGHT - (no_drop() + NO_HEAD_DIP) * NO_SCALE)
+	return M
+
+// "NO." up and to the left of his head, moving in step with him but the opposite way to his head: right as he leans
+// left, up as he nods down.
+image/no/text
+	layer = 3
+	pixel_x = -NO_ORIGIN          // the view's bottom-left, so the maptext offsets are screen pixels
+	pixel_y = -NO_ORIGIN
+	maptext_x = NO_TEXT_X
+	maptext_y = NO_TEXT_Y
+	maptext_width = 240
+	maptext_height = 96
+	maptext = "<div style='text-align:center;font-family:Arial Black,Arial;font-size:64px;font-weight:bold;color:#ff0000'>NO.</div>"
+
+image/no/text/New()
+	..()
+	animate(src, transform = ~no_head_shift(-NO_SWAY), time = NO_TIME, loop = -1, easing = SINE_EASING)
+	animate(transform = null, time = NO_TIME, easing = SINE_EASING)
+	animate(transform = ~no_head_shift(NO_SWAY), time = NO_TIME, easing = SINE_EASING)
+	animate(transform = null, time = NO_TIME, easing = SINE_EASING)
+
+// The logos start spread over the free white: each as far as it can be from the ones before (farthest-point sampling
+// over the view, outside the boxes round the character and the text). From there the physics moves them.
+var/list/no_keepout = list(
+	list(193, 0, 480, 260),       // the character (x 238-480, up to 234 px), with his lean, and a logo's radius
+	list(157, 255, 363, 389))     // the letters, with their motion, and a logo's radius
+
+proc/no_clear(x, y)
+	if(x < 23 || y < 23 || x > 457 || y > 457)
+		return FALSE
+	for(var/list/r in no_keepout)
+		if(x >= r[1] && x <= r[3] && y >= r[2] && y <= r[4])
+			return FALSE
+	return TRUE
+
+proc/no_logo_homes()
+	var/list/free = list()
+	for(var/y = 23 to 457 step 8)
+		for(var/x = 23 to 457 step 8)
+			if(no_clear(x, y))
+				free += list(list(x, y))
+	var/list/homes = list(pick(free))
+	while(length(homes) < NO_LOGOS && length(homes) < length(free))
+		var/list/best
+		var/best_d = -1
+		for(var/list/p in free)
+			var/d = 1e9
+			for(var/list/h in homes)
+				d = min(d, (p[1] - h[1]) ** 2 + (p[2] - h[2]) ** 2)
+			if(d > best_d)
+				best_d = d
+				best = p
+		homes += list(best)
+	return homes
+
+image/no/logo
+	layer = 1.5
+
+image/no/logo/New()
+	..()
+	icon = media("icons/byond_logo.png")
+
+// Called by the physics each tick: the logo turned by `angle` and centred on screen pixel (x, y).
+image/no/logo/proc/place(x, y, angle)
+	var/matrix/M = matrix()
+	M.Turn(angle)
+	M.Translate(x - 16 - NO_ORIGIN, y - 16 - NO_ORIGIN)
+	transform = M
+
+// The physics' settings and the character's silhouette (the lower body, upper body and head of icons/body_no.dmi, read
+// pixel by pixel: '1' where any is solid, rows from the bottom), given once at world start.
+proc/no_configure()
+	var/text = ""
+	var/list/parts = list(icon('icons/body_no.dmi', "lower"), icon('icons/body_no.dmi', "upper"), icon('icons/body_no.dmi', "head"))
+	for(var/y in 1 to 32)
+		for(var/x in 1 to 32)
+			var/solid = FALSE
+			for(var/icon/I in parts)
+				if(I.GetPixel(x, y))
+					solid = TRUE
+					break
+			text += solid ? "1" : "0"
+	var/list/letters = NO_LETTERS
+	call_ext(LIB, "byond:NoConfigure")(list(NO_LOGO_SPEED, NO_LOGO_SPIN, NO_LOGO_RADIUS, NO_CENTER_X, NO_CENTER_Y,
+		NO_SCALE, 15.5, 11, NO_SWAY, NO_TIME, NO_HEAD_HEIGHT, (no_drop() + NO_HEAD_DIP) * NO_SCALE,
+		letters[1], letters[2], letters[3], letters[4]), text)
+
+// A lean of `angle` degrees (clockwise; negative leans left) about the hips (15.5, 11), then the scale-up.
+proc/no_sway(angle)
+	var/matrix/M = matrix()
+	M.Translate(16 - 15.5, 16 - 11)
+	M.Turn(angle)
+	M.Translate(15.5 - 16, 11 - 16)
+	M.Scale(NO_SCALE)
+	return M
+
+// A piece of the corner character: icons/body_no_hd.dmi (built by tools/build_body.py), the sprite at 4x with a thin
+// outline baked in, the head wearing the thin glasses. Each piece carries its own scale-up, lean and nod. The 128 px
+// icon is drawn 96 px to the left of the 32 px sprite spot (an icon always reaches up and right from where it is drawn),
+// and fit_matrix() puts it back over that spot.
+#define NO_PIECE_SHIFT 96
+image/no/piece
+	icon = 'icons/body_no_hd.dmi'
+	var/part
+
+// pixel offsets: the sprite's spot is its centre (420, 60) less 16, from NO_ORIGIN; then the 4x icon's shift.
+image/no/piece/New(icon, loc, part, layer_)
+	..()
+	src.part = part
+	icon_state = part
+	layer = layer_
+	pixel_x = NO_CENTER_X - 16 - NO_ORIGIN - NO_PIECE_SHIFT
+	pixel_y = NO_CENTER_Y - 16 - NO_ORIGIN
+	var/matrix/turned = no_turn_matrix(part)
+	var/matrix/down = turned * no_nod_matrix(part)
+	transform = fit(turned * no_sway(0))
+	// Four steps of NO_TIME, looped: down leaning left, up and straight, down leaning right, up and straight.
+	animate(src, transform = fit(down * no_sway(-NO_SWAY)), time = NO_TIME, loop = -1, easing = SINE_EASING)
+	animate(transform = fit(turned * no_sway(0)), time = NO_TIME, easing = SINE_EASING)
+	animate(transform = fit(down * no_sway(NO_SWAY)), time = NO_TIME, easing = SINE_EASING)
+	animate(transform = fit(turned * no_sway(0)), time = NO_TIME, easing = SINE_EASING)
+
+image/no/piece/proc/fit(matrix/M)
+	return fit_matrix(M, 4, -NO_PIECE_SHIFT, 0)
+
+// The turn: the upper body and head skewed vertically about the body's centre line (sprite x 15.5), as CSS's skewY
+// does with y down: each pixel goes down by tan(skew) times how far right of the line it is. Both pieces share the
+// line, so the head stays on the neck. In sprite pixels about the sprite's centre (16, 16), y up: y' = y - k (x + 0.5).
+proc/no_turn_matrix(part)
+	if(part != "upper" && part != "head" && part != "hair")
+		return matrix()
+	var/k = tan(NO_TURN_SKEW)
+	return matrix(1, 0, 0, -k, 1, -k * 0.5)
+
+// The piece's nod at its lowest, in sprite pixels with y up (about the sprite's centre, 16, 16): the upper body
+// (chest, arms and hands) squashes slightly from the waist, so the shoulders come down a little; the head comes down
+// with them and further, gets shorter and tilts to the left, about the neck (15.5, 22). The lower body does not nod.
+proc/no_nod_matrix(part)
+	var/matrix/M = matrix()
+	switch(part)
+		if("upper")
+			M.Translate(16 - 15.5, 16 - 8)
+			M.Scale(NO_WIDEN, NO_SQUASH)
+			M.Translate(15.5 - 16, 8 - 16)
+		if("head", "hair")
+			M.Translate(16 - 15.5, 16 - 22)
+			M.Scale(1, NO_HEAD_SQUASH)
+			M.Turn(-NO_HEAD_TILT)     // Turn() is clockwise: negative tilts to the left
+			M.Translate(15.5 - 16, 22 - 16 - no_drop() - NO_HEAD_DIP)
+	return M
+
+mob/player/var/list/no_images   // the NO. screen's images while it shows, or null
+mob/player/var/image/no_scene   // one of them, which the physics knows the screen by
+
+mob/player/verb/no()
+	set name = "NO"
+	if(!client)
+		return
+	if(no_images)
+		close_no()
+		return
+	if(dancing)
+		stop_dance()
+	no_scene = new /image/no/wiki(null, src)
+	no_images = list(no_scene, new /image/no/text(null, src))
+	var/list/layers = list("lower" = 2, "upper" = 2.1, "head" = 2.2)
+	for(var/part in layers)
+		no_images += new /image/no/piece(null, src, part, layers[part])
+	// The hair, at 4x with its outline, nodding with the head.
+	var/image/no/piece/hair_piece = new(null, src, "hair", 2.3)
+	wear_hair(hair_piece, 'icons/hair_hd.dmi')
+	no_images += hair_piece
+	var/list/logos = list(), at = list()
+	for(var/list/home in no_logo_homes())
+		var/image/no/logo/L = new(null, src)
+		L.place(home[1], home[2], 0)
+		logos += L
+		at += home
+	no_images += logos
+	client.images += no_images
+	call_ext(LIB, "byond:NoStart")(no_scene, world.time, logos, at)
+	if(NO_SONG)
+		client << sound(NO_SONG, repeat = TRUE, channel = NO_CHANNEL, volume = 100)
+
+mob/player/proc/close_no()
+	if(!no_images)
+		return
+	call_ext(LIB, "byond:NoStop")(no_scene)
+	if(client)
+		client.images -= no_images
+		client << sound(null, channel = NO_CHANNEL)
+	no_images = null
+	no_scene = null
+
+mob/player/Logout()
+	close_no()
+	..()
+
+mob/verb/add(a as num, b as num)
+	src << "[a] + [b] = [call_ext(LIB, "byond:AddNumbers")(a, b)] (computed in C++)"
+
+// --- Flamethrower ---
+// Hold the middle button: every tick the C++ side (fire.cpp) fires fire particles from the player toward the mouse.
+// They fly as hot streaks, slow down and stop a few tiles out, catch and burn, gather into bigger fires where they
+// land close together, die down to embers and go out 10 seconds after they were fired. Purely visual.
+
+client/var/firing = FALSE        // left button held: the flamethrower
+client/var/blowing = FALSE       // right button held (without shift): the air blower
+client/var/aim_x = 0             // the world pixel both aim at: under the mouse
+client/var/aim_y = 0
+
+client/MouseDown(object, location, control, params)
+	var/list/p = params2list(params)
+	var/mob/player/me = mob
+	if(istype(me) && me.dead)  // the dead do nothing
+		return ..()
+	if(p["middle"])
+		var/list/w = screen_to_world(p)
+		if(w)
+			call_ext(LIB, "byond:BulletFire")(mob, w[1], w[2])
+	else if(p["left"] && p["shift"])
+		return ..()                       // shift+left drills, on Click
+	else if(p["left"] && p["ctrl"] && try_blunt(object, p))
+		return ..()
+	else if(p["right"] && !p["shift"] && start_slash(object, p))  // the right button cuts: with a sword, a slash
+		return ..()
+	else if(p["right"] && !p["shift"] && try_cut(object, p))
+		return ..()
+	else if(p["left"])
+		aim_at(p)
+		firing = TRUE
+	// (The right button's air blower is switched off for now; its code is kept: start_blower, FireBlow.)
+	return ..()
+
+client/MouseUp(object, location, control, params)
+	release(params2list(params))
+	return ..()
+
+// A drag ends here rather than in MouseUp.
+client/MouseDrop(src_object, over_object, src_location, over_location, src_control, over_control, params)
+	release(params2list(params))
+	return ..()
+
+client/proc/release(list/p)
+	if(p["right"] && slashing)
+		finish_slash()
+	if(p["left"])
+		firing = FALSE
+	if(p["right"] && blowing)
+		blowing = FALSE
+		var/mob/player/P = mob
+		if(istype(P))
+			P.stop_blower()
+
+// The world pixel under the mouse, from where on the screen it is ("[map:]x:px,y:py": tiles and pixels from 1), not
+// from what it is over, so it works wherever the mouse is. The view is centred on the player, so the middle of the
+// screen is the player's centre (bound_pixloc(mob, 0)) and the rest follows. Returns list(x, y), 1-based like
+// pixlocs, or null if there is no screen position.
+client/proc/screen_to_world(list/p)
+	var/list/halves = splittext(p["screen-loc"], ",")
+	var/pixloc/c = bound_pixloc(mob, 0)
+	if(length(halves) != 2 || !c)
+		return null
+	var/list/sx = splittext(halves[1], ":")
+	var/list/sy = splittext(halves[2], ":")
+	if(length(sx) < 2 || length(sy) < 2)
+		return null
+	var/x = (text2num(sx[length(sx) - 1]) - 1) * 32 + text2num(sx[length(sx)])
+	var/y = (text2num(sy[length(sy) - 1]) - 1) * 32 + text2num(sy[length(sy)])
+	var/middle = world.view * 32 + 16  // the middle pixel of the 15x15 view
+	return list(c.x + x - middle, c.y + y - middle)
+
+// Points the flamethrower and the blower at the mouse.
+client/proc/aim_at(list/p)
+	var/list/w = screen_to_world(p)
+	if(!w)
+		return FALSE
+	aim_x = w[1]
+	aim_y = w[2]
+	return TRUE
+
+// Clicks that land on nothing else (BYOND only reports a mouse press over something drawn) hit this: a black square
+// behind the whole map, the size of the view. It hands the click to map_click by screen position.
+obj/click_catcher
+	icon = 'icons/white.png'
+	color = "#000000"
+	screen_loc = "1,1 to 15,15"
+	plane = -100
+	layer = BACKGROUND_LAYER
+	mouse_opacity = 2
+
+obj/click_catcher/Click(location, control, params)
+	var/list/p = params2list(params)
+	var/list/w = usr.client?.screen_to_world(p)
+	if(w)
+		usr.client.map_click(w[1], w[2], p)
+
+mob/player/verb/extinguish()
+	set name = "Extinguish"
+	call_ext(LIB, "byond:FireClear")()
+
+// One fire particle. The C++ side moves it (loc and pixel offsets, as droplets), picks its flame (icon_state f1..f4 by
+// size, three variants each, "jet" while it flies, "ember" at the end), and sets layer, color and alpha.
+obj/fire
+	icon = 'icons/fire.dmi'      // 64x80: a flame's base is its pixel (32, 16)
+	icon_state = "jet"
+	plane = FIRE_PLANE
+	mouse_opacity = 0
+	animate_movement = NO_STEPS
+	appearance_flags = PIXEL_SCALE
+
+// Turns the flying streak (drawn pointing east, centred in the icon) toward its direction, degrees counterclockwise
+// from east. turn() goes clockwise, hence the minus.
+obj/fire/New()
+	..()
+	if(world.params["stillfire"])  // a client-cost experiment: fire without its animation
+		icon = 'icons/fire_still.dmi'
+
+obj/fire/proc/aim(angle)
+	transform = turn(matrix(), -angle)
+
+// Leans in the wind: x' = x + k y is a skew whose top goes k px sideways per px up; e shortens it. The constants keep
+// the flame's base, 24 px below the icon's centre, where it is.
+obj/fire/proc/lean(k, e)
+	transform = matrix(1, k, 24 * k, 0, e, 24 * e - 24)
+
+// A cluster's blaze, scaled by s about the flame's base (24 px below the icon's centre).
+obj/fire/proc/blaze(s)
+	transform = matrix(s, 0, 0, 0, s, 24 * s - 24)
+
+// It landed: the flame stands up.
+obj/fire/proc/settle()
+	transform = null
+
+// The light on one tile with fire on it: a 160 px orange glow added into the light map. The C++ side sets this
+// holder's alpha from the tile's heat (in steps, only when it changes); the glow inside it flickers on its own, an
+// animate() loop run by the client, so flicker costs the server nothing. set_level adds sparks (1) and smoke (2).
+obj/fire_light
+	plane = LIGHTING_PLANE
+	layer = 2
+	mouse_opacity = 0
+	alpha = 0
+	var/obj/fire_emitter/sparks/sparks
+	var/obj/fire_emitter/smoke/smoke
+
+obj/fire_light/New()
+	..()
+	vis_contents += new /obj/fire_glow
+
+obj/fire_glow
+	icon = 'icons/fire_light.png'
+	pixel_x = -64                // centred on the tile
+	pixel_y = -64
+	plane = LIGHTING_PLANE
+	layer = 2
+	blend_mode = BLEND_ADD
+	mouse_opacity = 0
+
+obj/fire_glow/New()
+	..()
+	// Two out-of-step flickers: a quick one in alpha and a slower swell in size.
+	var/t = rand(8, 14) / 10
+	animate(src, alpha = 200, time = t, loop = -1, easing = SINE_EASING)
+	animate(alpha = 255, time = t * 0.7, easing = SINE_EASING)
+	animate(alpha = 225, time = t * 1.3, easing = SINE_EASING)
+	animate(alpha = 255, time = t, easing = SINE_EASING)
+	var/g = rand(18, 26) / 10
+	animate(src, transform = matrix(1.08, 0, 0, 0, 1.08, 0), time = g, loop = -1, easing = SINE_EASING, flags = ANIMATION_PARALLEL)
+	animate(transform = null, time = g, easing = SINE_EASING)
+
+obj/fire_light/proc/set_level(level)
+	if(world.params["noparticles"])
+		level = 0
+	if(level >= 1 && !sparks)
+		sparks = new
+		vis_contents += sparks
+	else if(level < 1 && sparks)
+		vis_contents -= sparks
+		sparks = null
+	if(level >= 2 && !smoke)
+		smoke = new
+		vis_contents += smoke
+	else if(level < 2 && smoke)
+		vis_contents -= smoke
+		smoke = null
+
+// Sparks and smoke, shown on a fire's light through vis_contents. They undo the light's alpha and colour, and draw on
+// their own planes.
+// Each emitter picks a variant at random, may be mirrored, and sways side to side on a loop of its own (the client plays
+// it), so neighbouring hot tiles never move alike.
+obj/fire_emitter/var/base = "sparks"  // the variants are base_0 .. base_(variants - 1)
+obj/fire_emitter/var/variants = 4
+
+obj/fire_emitter/New()
+	..()
+	icon_state = "[base]_[rand(0, variants - 1)]"
+	var/flip = pick(-1, 1)
+	transform = matrix(flip, 0, 0, 0, 1, 0)
+	var/x0 = pixel_x
+	var/sway = rand(2, 5)
+	var/t = rand(12, 24)
+	animate(src, pixel_x = x0 + sway, time = t, loop = -1, easing = SINE_EASING)
+	animate(pixel_x = x0 - sway, time = t * 2, easing = SINE_EASING)
+	animate(pixel_x = x0, time = t, easing = SINE_EASING)
+
+obj/fire_emitter
+	mouse_opacity = 0
+	invisibility = 1             // players who choose Simple-fire do not see (or receive, or simulate) these
+	appearance_flags = RESET_ALPHA | RESET_COLOR | RESET_TRANSFORM
+
+// Sparks and smoke over a hot tile: pre-baked loops (icons/sparks.dmi, icons/smoke.dmi, made by tools/icons.cpp) the
+// client only has to play, in place of BYOND's particle system, which the client simulates particle by particle every
+// frame. Each is drawn from the middle of the tile it is over.
+obj/fire_emitter/sparks
+	icon = 'icons/sparks.dmi'    // 64x96, rising from the bottom middle; four variants
+	icon_state = "sparks_0"
+	pixel_x = -16
+	plane = FIRE_PLANE
+	layer = 6
+	blend_mode = BLEND_ADD
+
+obj/fire_emitter/smoke
+	icon = 'icons/smoke.dmi'     // 64x112, rising from the bottom middle; three variants
+	icon_state = "smoke_0"
+	base = "smoke"
+	variants = 3
+	pixel_x = -16
+	pixel_y = 18                 // from the flames' tips
+	plane = SMOKE_PLANE
+	alpha = 120
+
+// The flames bloom: their brightest parts spill a soft glow round them.
+obj/plane_master/fire
+	appearance_flags = PLANE_MASTER
+	plane = FIRE_PLANE
+	screen_loc = "1,1"
+
+obj/plane_master/fire/New()
+	..()
+	if(world.params["nobloom"])
+		return
+	filters += filter(type = "bloom", threshold = "#b07030", size = 3, offset = 1, alpha = 200)
+
+// --- Lighting ---
+// light.cpp works out the light at every tile corner (lamps, blocked by walls) and gives each lit tile an
+// /obj/lighting_tile whose colour matrix blends its four corners smoothly. The lighting plane holds those, an ambient
+// backdrop and the moving lights (fire, players), and its master multiplies it all onto the scene below.
+
+obj/plane_master/lighting
+	appearance_flags = PLANE_MASTER
+	plane = LIGHTING_PLANE
+	blend_mode = BLEND_MULTIPLY
+	screen_loc = "1,1"
+
+// The ambient light everywhere: one white square scaled over the whole 15x15 view, tinted LIGHT_AMBIENT.
+obj/lighting_backdrop
+	icon = 'icons/white.png'
+	screen_loc = "CENTER"
+	plane = LIGHTING_PLANE
+	layer = BACKGROUND_LAYER      // a screen object draws over map objects on its plane, unless it is background
+	color = LIGHT_AMBIENT
+	mouse_opacity = 0
+
+obj/lighting_backdrop/New()
+	..()
+	transform = matrix(world.view * 2 + 1, 0, 0, 0, world.view * 2 + 1, 0)
+
+// One lit tile's corner gradient (icons/lighting.png); light.cpp writes its colour matrix.
+obj/lighting_tile
+	icon = 'icons/lighting.png'
+	plane = LIGHTING_PLANE
+	layer = 1
+	mouse_opacity = 0
+	animate_movement = NO_STEPS
+
+// Each player carries a faint warm light of their own, so the dark between lamps is still walkable. The client moves
+// it with the player: no server work.
+obj/player_glow
+	icon = 'icons/glow.png'
+	pixel_x = -64
+	pixel_y = -64
+	plane = LIGHTING_PLANE
+	layer = 2
+	blend_mode = BLEND_ADD
+	color = "#ffe2b8"
+	alpha = 90
+	mouse_opacity = 0
+	appearance_flags = RESET_COLOR | RESET_TRANSFORM | KEEP_APART
+
+// A floor lamp: the stand is lit like everything else, the bulb is drawn over the light map (and blooms with the fire).
+obj/lamp
+	icon = 'icons/lamp.png'
+	layer = OBJ_LAYER
+	mouse_opacity = 0
+
+obj/lamp/New(loc, light_color)
+	..()
+	var/image/bulb = image('icons/lamp.png')
+	bulb.plane = FIRE_PLANE
+	bulb.color = light_color
+	bulb.appearance_flags = RESET_COLOR
+	overlays += bulb
+
+proc/lamp(x, y, light_color, radius, intensity)
+	var/turf/T = locate(x, y, 1)
+	if(!T || T.density)
+		return FALSE
+	new /obj/lamp(T, light_color)
+	call_ext(LIB, "byond:AddLight")(x, y, radius, light_color, intensity)
+	return TRUE
+
+// Lamps: four in the spawn room's corners, a coloured one in each liquid room, two by the wave pool, and one near
+// every point of an 8-tile grid over the maze (on the nearest floor), in a few warm and cool tints.
+proc/place_lamps()
+	for(var/dx in list(-3, 3))
+		for(var/dy in list(-3, 3))
+			lamp(CENTER + dx, CENTER + dy, "#ffd9a0", 6, 0.9)
+	lamp(4, CENTER, "#ff3030", 6, 1)
+	lamp(MAP_SIZE - 3, CENTER, "#50a8ff", 6, 1)
+	lamp(CENTER - 6, POOL_Y1 + 4, "#70e8ff", 6, 0.9)
+	lamp(CENTER + 6, POOL_Y1 + 4, "#70e8ff", 6, 0.9)
+	var/list/tints = list("#ffd9a0", "#ffd9a0", "#ffe9c8", "#ffb060", "#c8e0ff", "#a0ffb0", "#d0a0ff")
+	for(var/gx = 5; gx < MAP_SIZE; gx += 8)
+		for(var/gy = 5; gy < MAP_SIZE; gy += 8)
+			if(abs(gx - CENTER) <= ROOM_RADIUS + 1 && abs(gy - CENTER) <= ROOM_RADIUS + 1)
+				continue
+			var/placed = FALSE
+			for(var/r = 0; r <= 2 && !placed; r++)
+				for(var/turf/floor/T in block(locate(max(1, gx - r), max(1, gy - r), 1), locate(min(MAP_SIZE, gx + r), min(MAP_SIZE, gy + r), 1)))
+					if(!(locate(/obj/lamp) in range(4, T)))
+						placed = lamp(T.x, T.y, pick(tints), 6, 0.85)
+						break
+
+// --- Fire contact ---
+// fire.cpp calls this when the player steps into burning fire (in = 1, flames = how many) or out of it (in = 0).
+mob/player/proc/fire_contact(in_fire, flames)
+	if(in_fire)
+		src << "<span style='color:#ff7a30'><b>You walk into the fire!</b> ([flames] flame[flames == 1 ? "" : "s"] round you; no damage)</span>"
+	else
+		src << "<span style='color:#9ab'>You are out of the fire.</span>"
+
+// --- FPS counter ---
+// Top left: the client's frame rate setting, the server's measured ticks a second, and the native library's time per
+// tick. DM cannot read how many frames the client really draws, so the first is the target it was given.
+obj/hud_fps
+	screen_loc = "WEST:6,NORTH:-40"
+	plane = HUD_PLANE
+	maptext_width = 360
+	maptext_height = 64
+	maptext_y = 0
+	mouse_opacity = 0
+
+client/var/obj/hud_fps/fps_counter = new
+
+proc/update_fps(tps, native_ms)
+	for(var/mob/player/P in players)
+		var/obj/hud_fps/H = P.client?.fps_counter
+		var/fps_client = P.client?.fps
+		if(H)
+			H.maptext = "<span style='font-family:monospace;font-size:7pt;color:#9f9;-dm-text-outline:1px black'>[round(fps_client, 0.1)] FPS (client)<br>[round(tps, 0.1)] TPS (server, target [WORLD_FPS])<br>native [round(native_ms, 0.01)] ms/tick</span>"
+
+// The compiler refuses a client fps over 100 as a default, so it is set here, and what BYOND keeps is logged.
+client/New()
+	. = ..()
+	tick_lag = round(10 / (perf_clientfps || CLIENT_FPS), 0.01)
+	world.log << "client [ckey]: fps set to [CLIENT_FPS], now [fps]"
+
+// --- Air blower ---
+// While the right button is held, the C++ side blows a cone of wind from the player toward the mouse (fire.cpp:
+// blow). What the player sees of the wind is BYOND particles streaming out of them, turned toward the aim.
+obj/blower_fx
+	plane = SMOKE_PLANE
+	alpha = 120
+	mouse_opacity = 0
+	appearance_flags = RESET_COLOR | RESET_ALPHA | KEEP_APART
+	particles = new /particles/wind
+
+particles/wind
+	icon = 'icons/air.png'
+	width = 480
+	height = 480
+	count = 90
+	spawning = 3
+	lifespan = generator("num", 9, 15)
+	fadein = 2
+	fade = 6
+	position = generator("box", list(10, -8, 0), list(16, 8, 0))
+	velocity = generator("box", list(6, -0.5, 0), list(9.5, 0.5, 0))
+	drift = generator("sphere", 0, 0.25)
+	friction = 0.04
+	color = "#e2f4ff"
+
+mob/player/var/obj/blower_fx/blower
+mob/player/var/blower_angle = null
+
+mob/player/proc/start_blower()
+	if(!blower)
+		blower = new
+		vis_contents += blower
+	blower_angle = null
+
+mob/player/proc/stop_blower()
+	if(blower)
+		vis_contents -= blower
+		blower = null
+
+// Turns the stream toward the aim (degrees counterclockwise from east), when it has moved by 2 degrees or more.
+mob/player/proc/aim_blower(angle)
+	if(!blower || (!isnull(blower_angle) && abs(angle - blower_angle) < 2))
+		return
+	blower_angle = angle
+	blower.transform = turn(matrix(), -angle)
+
+// --- Vapour ---
+// Steam over a tile where liquid is boiling: a looping steam column (icons/steam.dmi, made by tools/icons.cpp) that the
+// client plays. vapor.cpp places one from its pool on a steaming tile and sets its alpha, size and colour (the
+// liquid's vapour colour) as the tile's steam rises and fades. It is drawn over the flames, as smoke is.
+obj/vapor
+	icon = 'icons/steam.dmi'      // 48x64: the column rises from the middle of its bottom edge
+	icon_state = "steam"
+	pixel_x = -8                 // centred on the tile
+	plane = SMOKE_PLANE          // over the flames, which it rises from
+	alpha = 0
+	mouse_opacity = 0
+	animate_movement = NO_STEPS
+
+// Size s about the column's base (32 px below the icon's centre).
+obj/vapor/New()
+	..()
+	if(world.params["nosteam"])  // a client-cost experiment
+		invisibility = 101
+
+obj/vapor/proc/size(s)
+	transform = matrix(s, 0, 0, 0, s, 32 * s - 32)
+
+// --- Blood ---
+// blood.cpp is the simulation (see its header): wounds, blood on bodies, drops, stains, pools, footprints, bullets
+// and cuts. DM only gives it objects to draw with and turns its calls into effects.
+
+// Which body part is drawn on top at each pixel of the 32x32 sprite (rows from the bottom), as 'a' + the part's index
+// in `parts`, or '.' for none: the body grid blood runs on. Hair and glasses are not skin.
+proc/blood_owner_map(list/parts)
+	var/list/icons = list()
+	for(var/name in parts)
+		if(!(name in list("hair", "glasses")))
+			icons[name] = icon('icons/body.dmi', name)
+	var/map = ""
+	for(var/y in 1 to 32)
+		for(var/x in 1 to 32)
+			var/best = null
+			var/best_layer = -1e9
+			for(var/name in icons)
+				var/icon/I = icons[name]
+				var/list/info = body_parts[name]
+				if(I.GetPixel(x, y) && info[1] > best_layer)
+					best = name
+					best_layer = info[1]
+			map += best ? ascii2text(97 + parts.Find(best) - 1) : "."
+	return map
+
+// One pixel of blood on a body: drawn in its limb (so it follows the limb), at sprite pixel (x, y) from the bottom-left.
+mob/player/proc/blood_pixel(part, x, y)
+	var/obj/limb/L = limbs?[part]
+	if(!L)
+		return null
+	var/obj/blood_px/B = new
+	B.pixel_x = x
+	B.pixel_y = y
+	L.vis_contents += B
+	return B
+
+obj/blood_px
+	icon = 'icons/px.png'
+	alpha = 0
+	mouse_opacity = 0
+	vis_flags = VIS_INHERIT_PLANE | VIS_INHERIT_LAYER | VIS_INHERIT_ID
+
+// --- Health and death ---
+// Physiology is DM's (as Z-City's is for zblood): health, and death. blood.cpp reports wounds (with the damage they
+// do) and keeps the blood volume, which DM reads once a second: below BLOOD_LOW ml the body loses health.
+
+mob/player/var/health = MAX_HEALTH
+mob/player/var/dead = FALSE
+var/list/blood_bodies = list()       // every mob blood.cpp knows
+
+proc/add_blood_body(mob/player/M)
+	call_ext(LIB, "byond:BloodAddBody")(M, !M.client)  // fire chars everyone but the players
+	blood_bodies |= M
+	M.show_health()
+
+proc/remove_blood_body(mob/player/M)
+	call_ext(LIB, "byond:BloodRemoveBody")(M)
+	blood_bodies -= M
+
+// blood.cpp tells a body when it is wounded (kind: "shot", "cut" or "blunt"); everyone near hears of it.
+mob/player/proc/wounded(arterial, damage, kind)
+	if(dead)
+		return
+	for(var/mob/player/M in view(7, src))
+		M << "<span style='color:#c0303a'>[src] is [kind == "shot" ? "shot" : kind == "cut" ? "cut" : "struck"][arterial ? ", and blood spurts from an artery!" : "."] (-[round(damage)] HP)</span>"
+	hurt(damage)
+
+// Fire hurts: blood.cpp calls this for the dummy (any fire), fire.cpp for players (anyone's fire but their own).
+mob/player/proc/burned(damage)
+	hurt(damage)
+
+mob/player/proc/hurt(damage)
+	if(dead)
+		return
+	health = max(0, health - damage)
+	show_health()
+	if(health <= 0)
+		die()
+
+// Everyone carries their health over their head (and a player sees theirs in the Stat panel too).
+mob/player/proc/show_health()
+	maptext_width = 64
+	maptext_x = -16
+	maptext_y = 34
+	var/c = health > 60 ? "#8f8" : health > 25 ? "#fd6" : "#f55"
+	maptext = dead ? "<span style='text-align:center;color:#f55;font-size:6pt;-dm-text-outline:1px black'>DEAD</span>" : "<span style='text-align:center;color:[c];font-size:6pt;-dm-text-outline:1px black'>HP [round(health)]</span>"
+
+// Death: the body falls 90 degrees to its left or right, and blood.cpp is given the new transform, so its blood runs
+// the way gravity now pulls across the body, and its wounds stop pumping (no heartbeat).
+mob/player/proc/die()
+	dead = TRUE
+	drop_sword()
+	density = FALSE
+	if(walking)
+		set_walking(FALSE)
+	var/matrix/M = turn(matrix(), pick(-90, 90))
+	animate(src, transform = M, time = 4, easing = BOUNCE_EASING | EASE_OUT)
+	call_ext(LIB, "byond:BloodSetTransform")(src, M.a, M.b, M.c, M.d, M.e, M.f, TRUE)
+	show_health()
+	for(var/mob/player/P in view(7, src))
+		P << "<span style='color:#f55'><b>[src] dies.</b></span>"
+	if(client)
+		src << "You died. Use Respawn to come back as a new person (your body stays here)."
+
+// A dead player comes back as a new person at the spawn; their old body stays where it fell, a corpse that keeps its
+// wounds and blood (and keeps bleeding into its pools). A gibbed player is brought back at once.
+mob/player/verb/respawn()
+	set name = "Respawn"
+	if(!dead)
+		src << "You are still alive."
+		return
+	respawn_as_new()
+
+mob/player/proc/respawn_as_new()
+	if(!client)
+		return
+	var/mob/player/P = new(locate(CENTER, CENTER, 1))
+	P.hair = pick(short_hair)
+	P.wear_hair(P.limbs["hair"], 'icons/hair.dmi')
+	var/old = name
+	client.mob = P
+	name = "[old]'s body"
+	P << "You are a new person."
+
+// Once a second: blood loss costs health.
+proc/blood_loss_tick()
+	for(var/mob/player/M in blood_bodies)
+		if(M.dead)
+			continue
+		var/ml = call_ext(LIB, "byond:BloodVolume")(M)
+		if(ml < BLOOD_LOW)
+			M.hurt((BLOOD_LOW - ml) / BLOOD_DRAIN)
+
+// The test dummy: a body like the player's, standing by spawn, to shoot, cut and strike.
+var/mob/player/npc/dummy
+
+mob/player/npc
+	name = "test dummy"
+
+proc/spawn_dummy()
+	if(dummy)
+		remove_blood_body(dummy)
+		dummy.loc = null
+	dummy = new(locate(CENTER + 2, CENTER, 1))
+	add_blood_body(dummy)
+
+mob/player/verb/clear_blood()
+	set name = "Clear-blood"
+	call_ext(LIB, "byond:BloodClear")()
+	src << "All the blood is gone (the blood room refills)."
+
+mob/player/verb/respawn_dummy()
+	set name = "Respawn-dummy"
+	spawn_dummy()
+	src << "A fresh test dummy stands by the spawn."
+
+// Ctrl+left-click on the dummy from close by: a blunt blow where the mouse is. blood.cpp bruises (and sometimes
+// splits) the skin and throws any blood there; the limb hit is dented a little.
+client/proc/try_blunt(atom/object, list/p)
+	var/mob/player/T = melee_target(object)
+	if(!T)
+		return FALSE
+	var/list/w = screen_to_world(p)
+	var/list/r = w && call_ext(LIB, "byond:BloodBlunt")(mob, T, w[1], w[2], CUT_REACH)
+	if(!islist(r))
+		return FALSE
+	var/obj/limb/L = T.limbs[r[1]]
+	L?.dent(r[2], r[3], r[4])
+	// The body rocks from the blow.
+	var/dx = round(cos(r[4]) * 2), dy = round(sin(r[4]) * 2)
+	animate(T, pixel_x = dx, pixel_y = dy, time = 0.5)
+	animate(pixel_x = 0, pixel_y = 0, time = 1.5, easing = ELASTIC_EASING)
+	return TRUE
+
+// A blunt blow's dent: the limb is squashed along the blow's direction about the point it hit (sprite pixel hx, hy;
+// the blow's angle in degrees anticlockwise), and bulges a little across it. Each further blow dents less; four at most.
+obj/limb/var/dents = 0
+
+obj/limb/proc/dent(hx, hy, angle)
+	if(dents >= 4)
+		return
+	dents++
+	var/squash = 1 - 0.12 / dents
+	var/bulge = 1 + 0.05 / dents
+	var/px = hx + 0.5 - 16
+	var/py = hy + 0.5 - 16
+	var/matrix/M = matrix()
+	M.Translate(-px, -py)
+	M.Turn(angle)            // the blow's direction onto x (Turn goes clockwise)
+	M.Scale(squash, bulge)
+	M.Turn(-angle)
+	M.Translate(px, py)
+	transform = M * transform
+
+// Left-click from close by on the dummy cuts it where the mouse is (blood.cpp: cut). True if it cut.
+client/proc/try_cut(atom/object, list/p)
+	var/mob/player/T = melee_target(object)
+	if(!T)
+		return FALSE
+	var/list/w = screen_to_world(p)
+	var/part = w && call_ext(LIB, "byond:BloodCut")(mob, T, w[1], w[2], CUT_REACH)
+	if(!part)
+		return FALSE
+	slash_fx(w[1], w[2])
+	return TRUE
+
+// Who a melee attack (cut, blow) is aimed at: the body under the mouse, else the nearest other body within two tiles.
+client/proc/melee_target(atom/object)
+	var/mob/player/T = object
+	if(istype(T) && T != mob)
+		return T
+	T = null
+	var/best = 1e9
+	for(var/mob/player/N in range(2, mob))
+		if(N == mob || !N.limbs)
+			continue
+		var/d = bounds_dist(N, mob)
+		if(d < best)
+			best = d
+			T = N
+	return T
+
+// A quick white swipe where the cut landed.
+client/proc/slash_fx(px, py)
+	var/turf/T = locate(round((px - 1) / 32) + 1, round((py - 1) / 32) + 1, 1)
+	if(!T)
+		return
+	var/obj/effect_slash/S = new(T)
+	S.pixel_x = (px - 1) % 32 - 16
+	S.pixel_y = (py - 1) % 32 - 16
+	var/pixloc/c = bound_pixloc(mob, 0)
+	var/angle = c ? arctan(px - c.x, py - c.y) + 90 : 0
+	S.transform = turn(matrix(0.4, 0, 0, 0, 1, 0), -angle)
+	animate(S, transform = turn(matrix(1, 0, 0, 0, 1, 0), -angle), alpha = 0, time = 2.5)
+	spawn(3)
+		S.loc = null
+
+obj/effect_slash
+	icon = 'icons/beam.png'
+	plane = FIRE_PLANE
+	mouse_opacity = 0
+
+// Floor pools: one soft 8x8 blob per 2 px cell holding blood; blood.cpp sets colour and alpha. The plane master turns
+// the blobs' summed alpha into one crisp outline (zblood's distance-alpha threshold): alpha * 4 - 1.
+obj/blood_pool
+	icon = 'icons/pool_blob.png'
+	plane = GORE_POOL_PLANE
+	alpha = 0
+	mouse_opacity = 0
+	animate_movement = NO_STEPS
+
+obj/plane_master/gore_pool
+	appearance_flags = PLANE_MASTER
+	plane = GORE_POOL_PLANE
+	screen_loc = "1,1"
+
+obj/plane_master/gore_pool/New()
+	..()
+	filters += filter(type = "color", color = list(1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,4, 0,0,0,-1))
+
+// A stain on the floor: a spot, drop, spined splash, glancing smear or shoe print (icons/blood_stains.dmi).
+obj/blood_stain
+	icon = 'icons/blood_stains.dmi'
+	layer = TURF_LAYER + 0.3
+	mouse_opacity = 0
+
+obj/blood_stain/proc/place(state, scale, angle, a)
+	icon_state = state
+	var/matrix/M = matrix(scale, 0, 0, 0, scale, 0)
+	M.Turn(-angle)
+	transform = M
+	alpha = a
+
+// A parcel of blood in the air.
+obj/blood_drop
+	icon = 'icons/blood_drop.png'
+	color = "#7c0509"
+	plane = PLAYER_PLANE
+	layer = MOB_LAYER + 3
+	mouse_opacity = 0
+	animate_movement = NO_STEPS
+
+// A bullet's tracer; blood.cpp moves it and calls hit_wall where it strikes a wall.
+obj/bullet
+	icon = 'icons/tracer.png'
+	plane = FIRE_PLANE
+	mouse_opacity = 0
+	animate_movement = NO_STEPS
+
+obj/bullet/proc/aim(angle)
+	transform = turn(matrix(), -angle)
+
+obj/bullet/proc/hit_wall(x, y)
+	icon = 'icons/spark.png'
+	transform = matrix(3, 0, 0, 0, 3, 0)
+	color = "#ffd080"
+	animate(src, transform = matrix(5, 0, 0, 0, 5, 0), alpha = 0, time = 2)
+	spawn(2)
+		loc = null
+
+// Started with -params "selftest=1": a shooter beside the dummy fires and cuts, then the blood ledger is logged.
+proc/blood_selftest(mob/player/npc/dummy)
+	var/mob/player/npc/shooter = new(locate(dummy.x - 3, dummy.y, 1))
+	call_ext(LIB, "byond:BloodAddBody")(shooter)
+	var/pixloc/d = bound_pixloc(dummy, 0)
+	for(var/i in 1 to 3)
+		call_ext(LIB, "byond:BulletFire")(shooter, d.x, d.y + i * 4 - 4)
+		sleep(5)
+	shooter.loc = locate(dummy.x - 1, dummy.y, 1)
+	sleep(1)
+	world.log << "selftest cut: [call_ext(LIB, "byond:BloodCut")(shooter, dummy, d.x - 2, d.y + 4, CUT_REACH)]"
+	// Dynamic cuts across the right arm (the viewer's left: rows 16-20 are arm alone), on a fresh dummy standing.
+	spawn_dummy()
+	var/mob/player/npc/fresh = global.dummy
+	sleep(2)
+	var/pixloc/f = bound_pixloc(fresh, 0)
+	world.log << "selftest dynamic cut: [fresh.dyn_cut(f.x - 16, f.y + 1, f.x - 5, f.y + 2)]; limbs left [length(fresh.limbs)]"
+	world.log << "selftest second cut: [fresh.dyn_cut(f.x - 16, f.y + 3, f.x - 5, f.y + 3)]"
+	world.log << "selftest third cut (capped): [fresh.dyn_cut(f.x - 16, f.y + 4, f.x - 5, f.y + 4)]"
+	sleep(300)
+	world.log << "selftest after 30 s: [call_ext(LIB, "byond:BloodStats")()]"
+	spawn_dummy()
+	dummy = global.dummy
+	for(var/i in 1 to 3)
+		sleep(5)
+		var/list/r = call_ext(LIB, "byond:BloodBlunt")(shooter, dummy, d.x - 2, d.y + 4, CUT_REACH)
+		world.log << "selftest blunt: [islist(r) ? jointext(r, ",") : "miss"]"
+		if(islist(r))
+			var/obj/limb/L = dummy.limbs[r[1]]
+			L?.dent(r[2], r[3], r[4])
+	sleep(20)
+	dummy.hurt(500)
+	world.log << "selftest dead: [dummy.dead], health [dummy.health]"
+	sleep(30)
+	spawn_dummy()
+	dummy = global.dummy
+	shooter.loc = locate(dummy.x - 4, dummy.y, 1)
+	sleep(5)
+	d = bound_pixloc(dummy, 0)
+	for(var/i in 1 to 60)
+		call_ext(LIB, "byond:FireEmit")(shooter, d.x, d.y)
+		sleep(world.tick_lag)
+	for(var/k in 1 to 5)
+		sleep(5)
+		world.log << "selftest fire: [call_ext(LIB, "byond:FireStats")()]"
+	sleep(25)
+	world.log << "selftest burning: [call_ext(LIB, "byond:BloodStats")()]"
+	world.log << "selftest sever r_arm: [dummy.dismember("r_arm", 0)]"
+	sleep(20)
+	world.log << "selftest explode head: [dummy.explode_part("head")] dead [dummy.dead]"
+	sleep(20)
+	spawn_dummy()
+	dummy = global.dummy
+	shooter.loc = locate(dummy.x - 2, dummy.y, 1)
+	sleep(5)
+	dummy.gib()
+	world.log << "selftest gibbed"
+	sleep(10)
+	for(var/i in 1 to 40)
+		step(shooter, EAST, 2)
+		sleep(world.tick_lag)
+		if(i % 10 == 0)
+			world.log << "selftest wading: [call_ext(LIB, "byond:BloodStats")()]"
+	sleep(10)
+	spawn_dummy()
+	dummy = global.dummy
+	sleep(2)
+	var/pixloc/d2 = bound_pixloc(dummy, 0)
+	call_ext(LIB, "byond:BulletFire")(shooter, d2.x, d2.y)
+	sleep(5)
+	world.log << "selftest respawned after gib: health [dummy.health]"
+	call_ext(LIB, "byond:BloodClear")()
+	sleep(2)
+	world.log << "selftest cleared: [call_ext(LIB, "byond:BloodStats")()]"
+	for(var/t in 1 to 6)
+		sleep(50)
+		world.log << "selftest t=[t * 5]s: [call_ext(LIB, "byond:BloodStats")()]"
+		world.log << "selftest native ms/tick: [fps_native_us / max(1, fps_ticks) / 1000]"
+	if(world.params["selftest"] != "show")
+		shutdown()
+
+// --- Dismemberment ---
+// Three independent pieces, in blood.cpp: sever (a part leaves as a piece of its own, thrown, falling, bleeding),
+// destroy (a part is blown apart) and burst (blood sprayed all round). DM moves the limbs and decides what kills;
+// gibbing is just all three together.
+
+// The groups a body comes apart in: each is cut off whole (a hand goes with its arm, hair and glasses with the head).
+var/list/limb_groups = list(
+	"head"  = list("head", "hair", "glasses"),
+	"r_arm" = list("r_arm", "r_hand"),
+	"l_arm" = list("l_arm", "l_hand"),
+	"r_leg" = list("r_leg", "r_calf", "r_foot"),
+	"l_leg" = list("l_leg", "l_calf", "l_foot"),
+	"chest" = list("chest"),
+	"groin" = list("groin"))
+var/list/vital_groups = list("head", "chest")  // losing one of these kills
+
+// A severed piece: the limbs it was cut with are drawn in it; blood.cpp throws it, moves it and turns it (pose).
+obj/gib_piece
+	plane = PLAYER_PLANE
+	layer = MOB_LAYER - 0.1
+	appearance_flags = PIXEL_SCALE | KEEP_TOGETHER
+	animate_movement = NO_STEPS
+
+obj/gib_piece/var/list/limbs = list()  // part name -> the /obj/limb it carries
+
+obj/gib_piece/proc/pose(a, b, c, d, e, f)
+	transform = matrix(a, b, c, d, e, f)
+
+// Blood on a piece is drawn in its limbs, as on a body.
+obj/gib_piece/proc/blood_pixel(part, x, y)
+	var/obj/limb/L = limbs[part]
+	if(!L)
+		return null
+	var/obj/blood_px/B = new
+	B.pixel_x = x
+	B.pixel_y = y
+	L.vis_contents += B
+	return B
+
+// The parts of a group the blood grid knows (hair and glasses are not skin).
+proc/skin_parts(group)
+	var/list/out = list()
+	for(var/p in limb_groups[group])
+		if(!(p in list("hair", "glasses")))
+			out += p
+	return out
+
+// Cuts a group off: its limbs move into a new piece that blood.cpp throws (force 0: it drops; 1: it flies).
+mob/player/proc/dismember(group, force = 0)
+	if(!limbs || !limbs[limb_groups[group][1]])
+		return FALSE
+	var/obj/gib_piece/G = new(loc)
+	G.name = "[name]'s [replacetext(group, "_", " ")]"
+	for(var/part in limb_groups[group])
+		var/obj/limb/L = limbs[part]
+		if(!L)
+			continue
+		vis_contents -= L
+		G.vis_contents += L
+		G.limbs[part] = L
+		limbs -= part
+	if(!call_ext(LIB, "byond:BloodSever")(src, skin_parts(group), G, force))
+		G.loc = null
+		return FALSE
+	if(group in vital_groups)
+		hurt(health + 1)
+	else
+		hurt(30)
+	return TRUE
+
+// Blows a group apart: its limbs are gone, blood and gore spray all round, the stump bleeds.
+mob/player/proc/explode_part(group)
+	if(!limbs || !limbs[limb_groups[group][1]])
+		return FALSE
+	call_ext(LIB, "byond:BloodDestroy")(src, skin_parts(group))
+	for(var/part in limb_groups[group])
+		var/obj/limb/L = limbs[part]
+		if(!L)
+			continue
+		vis_contents -= L
+		limbs -= part
+	if(group in vital_groups)
+		hurt(health + 1)
+	else
+		hurt(40)
+	return TRUE
+
+// Gibbing: a burst of blood from the torso, then every group thrown off as a piece; nothing is left standing.
+mob/player/proc/gib()
+	drop_sword()
+	if(client)  // a gibbed player comes back as a new person; their pieces stay where they fell
+		dead = TRUE
+		respawn_as_new()
+	call_ext(LIB, "byond:BloodBurst")(src, 240)
+	for(var/group in limb_groups)
+		dismember(group, 1)
+	remove_blood_body(src)
+	for(var/mob/player/P in view(7, src))
+		P << "<span style='color:#f33'><b>[src] explodes!</b></span>"
+	if(src == dummy)
+		dummy = null
+	loc = null
+
+mob/player/verb/gib_dummy()
+	set name = "Gib-dummy"
+	if(!dummy)
+		spawn_dummy()
+	var/choice = input("What happens to the test dummy?", "Gib-dummy") as null|anything in list("Gib it (explode into pieces)", "Explode its head", "Cut off a limb", "Blow off a limb")
+	if(!choice || !dummy)
+		return
+	switch(choice)
+		if("Gib it (explode into pieces)")
+			dummy.gib()
+		if("Explode its head")
+			dummy.explode_part("head")
+			for(var/mob/player/P in view(7, dummy))
+				P << "<span style='color:#f33'><b>[dummy]'s head bursts!</b></span>"
+		else
+			var/list/left = list()
+			for(var/group in limb_groups)
+				if(dummy.limbs[limb_groups[group][1]])
+					left += group
+			var/group = input("Which?", "Gib-dummy") as null|anything in left
+			if(!group || !dummy)
+				return
+			if(choice == "Cut off a limb")
+				dummy.dismember(group, 0)
+			else
+				dummy.explode_part(group)
+
+// Started with -params "selftest=fire": a shooter two tiles from the dummy fires at it for half a second every 5.
+proc/fire_selftest()
+	var/mob/player/npc/shooter = new(locate(dummy.x - 2, dummy.y, 1))
+	call_ext(LIB, "byond:BloodAddBody")(shooter)
+	while(1)
+		var/pixloc/d = bound_pixloc(dummy, 0)
+		for(var/i in 1 to 30)
+			call_ext(LIB, "byond:FireEmit")(shooter, d.x + 6, d.y)
+			sleep(world.tick_lag)
+		world.log << "fire selftest: [call_ext(LIB, "byond:FireStats")()]"
+		sleep(45)
+
+// Started with -params "selftest=perf;merge=0|1": a shooter fires into the spawn room without pause (the fire fills to
+// its cap of 900 flames), and the fire's profile is logged every 2 s.
+proc/perf_selftest()
+	call_ext(LIB, "byond:FireMerge")(world.params["merge"] != "0")
+	if(world.params["clientfps"])
+		for(var/client/C)
+			C.tick_lag = 10 / text2num(world.params["clientfps"])
+	perf_clientfps = text2num(world.params["clientfps"])
+	// scene=inferno: every floor tile of the map burns, three flames a tile, relit as they go out.
+	if(world.params["scene"] == "inferno")
+		inferno()
+		return
+	// scene=boil: the shooter stands in the water room and sets the water on fire (a client watching is put there too).
+	var/boil = world.params["scene"] == "boil"
+	var/mob/player/npc/shooter = new(boil ? locate(MAP_SIZE - 5, CENTER - 3, 1) : locate(CENTER - 3, CENTER - 2, 1))
+	call_ext(LIB, "byond:BloodAddBody")(shooter)
+	var/t = 0
+	while(1)
+		var/pixloc/s = bound_pixloc(shooter, 0)
+		if(world.params["fire"] != "0" && (!boil || t < 600))
+			call_ext(LIB, "byond:FireEmit")(shooter, s.x + (boil ? 60 : 100), s.y + (boil ? 60 : 0) + 30 * sin(t * 3))
+		t++
+		if(t % 120 == 0)
+			world.log << "perf t=[t / 60]s: [call_ext(LIB, "byond:FireStats")()]; native [fps_native_us / max(1, fps_ticks) / 1000] ms/tick, cpu [world.cpu]%"
+			world.log << "perf modules us: [call_ext(LIB, "byond:Profile")()]"
+			world.log << "perf liquids: [call_ext(LIB, "byond:LiquidStats")()]; vapour [call_ext(LIB, "byond:VaporStats")()]"
+		sleep(world.tick_lag)
+
+var/perf_clientfps = 0
+
+proc/inferno()
+	var/list/floors = list()
+	for(var/turf/floor/T in world)
+		floors += T
+	call_ext(LIB, "byond:FireCap")(length(floors) * 3 + 100)
+	var/t = 0
+	while(1)
+		// Light a tenth of the tiles each second, three flames each: with flames living 10 s, the whole map keeps burning.
+		for(var/i in 1 to round(length(floors) / 60) + 1)
+			var/turf/T = pick(floors)
+			for(var/k in 1 to 3)
+				call_ext(LIB, "byond:FireIgnite")((T.x - 1) * 32 + rand(4, 28), (T.y - 1) * 32 + rand(4, 28))
+		t++
+		if(t % 120 == 0)
+			world.log << "perf t=[t / 60]s: [call_ext(LIB, "byond:FireStats")()]; native [fps_native_us / max(1, fps_ticks) / 1000] ms/tick, cpu [world.cpu]%"
+			world.log << "perf modules us: [call_ext(LIB, "byond:Profile")()]"
+		sleep(world.tick_lag)
+
+// Players see the fire's sparks and smoke (invisibility 1) unless they choose simpler fire: then BYOND never sends
+// those emitters to their client, which saves it simulating BYOND particles (the fire's main client cost).
+mob/player
+	see_invisible = 1
+
+mob/player/verb/simple_fire()
+	set name = "Simple-fire"
+	see_invisible = see_invisible ? 0 : 1
+	src << "Fire sparks and smoke [see_invisible ? "on" : "off (simpler fire, lighter on your computer)"]."
+
+// --- Swords ---
+// Swords lie in the spawn room. Walk over one to pick it up: it shows in your hand, and your close-range cuts have a
+// SWORD_SEVER_CHANCE chance to take off the limb they land on. You drop it when you die; a taken sword's spot gets a
+// new one after SWORD_RESPAWN.
+
+mob/player/var/has_sword = FALSE
+mob/player/var/obj/held_sword/held
+
+obj/item/sword
+	name = "sword"
+	icon = 'icons/sword.png'
+	layer = OBJ_LAYER
+	var/turf/home                    // where a new one appears once this is taken, if it was a spawn's
+
+obj/item/sword/Crossed(atom/movable/A)
+	var/mob/player/P = A
+	if(!istype(P) || P.dead || P.has_sword || !P.client)
+		return
+	P.take_sword()
+	P << "You pick up a sword. Cuts with it can take limbs off."
+	if(home)
+		var/turf/T = home
+		spawn(SWORD_RESPAWN)
+			if(!(locate(/obj/item/sword) in T))
+				var/obj/item/sword/S = new(T)
+				S.home = T
+	loc = null
+
+// In the hand: the sword drawn on the right hand (the viewer's left), so it swings and dances with it.
+obj/held_sword
+	icon = 'icons/sword.png'
+	pixel_x = -10
+	pixel_y = -6
+	transform = matrix(0.7, 0, 0, 0, 0.7, 0)
+	mouse_opacity = 0
+	vis_flags = VIS_INHERIT_PLANE | VIS_INHERIT_ID
+
+mob/player/proc/take_sword()
+	has_sword = TRUE
+	held = new
+	var/obj/limb/H = limbs?["r_hand"]
+	if(H)
+		H.vis_contents += held
+
+mob/player/proc/drop_sword()
+	if(!has_sword)
+		return
+	has_sword = FALSE
+	for(var/obj/limb/L in vis_contents)
+		L.vis_contents -= held
+	for(var/part in limbs)
+		var/obj/limb/L = limbs[part]
+		L.vis_contents -= held
+	held = null
+	if(loc)
+		new /obj/item/sword(loc)
+
+proc/place_swords()
+	for(var/dx in list(-2, 2))
+		var/turf/T = locate(CENTER + dx, CENTER - 2, 1)
+		if(T && !T.density)
+			var/obj/item/sword/S = new(T)
+			S.home = T
+
+// --- Sword slashes and dynamic cuts ---
+// With a sword, holding the right button on someone in reach and dragging draws a slash: a line from where the press
+// was to the mouse (at most SLASH_MAX px, let go after SLASH_TIME), drawn on the attacker's screen only. Letting go
+// cuts where the line crosses the body, and with a SWORD_SEVER_CHANCE chance cuts the limb it crosses along the line:
+// what is past the line falls (blood.cpp: cutLimb), the stump is masked to what is left and the piece to what fell.
+
+client/var/slashing = FALSE
+client/var/slash_x0
+client/var/slash_y0
+client/var/slash_x1
+client/var/slash_y1
+client/var/slash_started = 0
+client/var/last_slash = -100
+client/var/image/slash_line
+
+client/proc/start_slash(atom/object, list/p)
+	var/mob/player/me = mob
+	if(!istype(me) || !me.has_sword || p["ctrl"] || p["shift"] || world.time - last_slash < SLASH_COOLDOWN)
+		return FALSE
+	// A slash starts wherever the press is, on a body or not: what it cuts is the body its line crosses (finish_slash).
+	var/list/w = screen_to_world(p)
+	if(!w)
+		return FALSE
+	slashing = TRUE
+	slash_x0 = w[1]
+	slash_y0 = w[2]
+	slash_x1 = w[1]
+	slash_y1 = w[2]
+	slash_started = world.time
+	slash_line = image('icons/beam.png', locate(round((w[1] - 1) / 32) + 1, round((w[2] - 1) / 32) + 1, 1), layer = FOV_LAYER + 1)
+	slash_line.plane = HUD_PLANE
+	slash_line.pixel_x = (w[1] - 1) % 32 - 16
+	slash_line.pixel_y = (w[2] - 1) % 32 - 16
+	slash_line.color = "#fff4d0"
+	slash_line.alpha = 0
+	images += slash_line
+	return TRUE
+
+client/proc/drag_slash(list/p)
+	if(world.time - slash_started > SLASH_TIME)
+		cancel_slash()
+		return
+	var/list/w = screen_to_world(p)
+	if(!w)
+		return
+	var/dx = w[1] - slash_x0, dy = w[2] - slash_y0
+	var/len = sqrt(dx * dx + dy * dy)
+	if(len > SLASH_MAX)  // capped: the line stops at SLASH_MAX the way the mouse went
+		dx *= SLASH_MAX / len
+		dy *= SLASH_MAX / len
+		len = SLASH_MAX
+	slash_x1 = slash_x0 + dx
+	slash_y1 = slash_y0 + dy
+	if(len < 1)
+		return
+	var/matrix/M = matrix()
+	M.Scale(len / 32, 0.6)
+	M.Translate(len / 2, 0)
+	M.Turn(-arctan(dx, dy))
+	slash_line.transform = M
+	slash_line.alpha = 230
+
+client/proc/cancel_slash()
+	slashing = FALSE
+	if(slash_line)
+		images -= slash_line
+	slash_line = null
+
+client/proc/finish_slash()
+	var/x0 = slash_x0, y0 = slash_y0, x1 = slash_x1, y1 = slash_y1
+	cancel_slash()
+	last_slash = world.time
+	var/mob/player/me = mob
+	if(!istype(me))
+		return
+	// The wound: on the first body in reach the line crosses, where it first crosses it (a short drag is a stab at the
+	// press point). The line can start off a body and cross onto one.
+	var/len = sqrt((x1 - x0) ** 2 + (y1 - y0) ** 2)
+	var/part = null
+	var/mob/player/T = null
+	for(var/i in 0 to max(1, round(len / 2)))
+		var/f = len < 1 ? 0 : min(1, i * 2 / len)
+		var/px = x0 + (x1 - x0) * f, py = y0 + (y1 - y0) * f
+		for(var/mob/player/N in range(2, me))
+			if(N == me || !N.limbs)
+				continue
+			part = call_ext(LIB, "byond:BloodCut")(me, N, px, py, CUT_REACH)
+			if(part)
+				T = N
+				slash_fx(px, py)
+				break
+		if(part)
+			break
+	if(!part || !T || len < 4 || !prob(SWORD_SEVER_CHANCE))
+		return
+	if(T.dyn_cut(x0, y0, x1, y1))
+		for(var/mob/player/M in view(7, T))
+			M << "<span style='color:#f33'><b>[me]'s sword cuts through [T]'s limb!</b></span>"
+
+// What hangs below a limb a dynamic cut goes through, and falls with it.
+var/list/hangs_below = list("r_arm" = list("r_hand"), "l_arm" = list("l_hand"), "r_leg" = list("r_calf", "r_foot"),
+	"l_leg" = list("l_calf", "l_foot"), "r_calf" = list("r_foot"), "l_calf" = list("l_foot"))
+
+// A cut mask on a limb (icons/cutmask.dmi): its edge through sprite pixel (hx, hy), the cut-off side toward `angle`
+// (degrees, y up). keep: this limb keeps the near side (the stump); else the far side (the piece).
+proc/cut_mask(obj/limb/L, hx, hy, angle, keep)
+	var/k = round(((angle % 360) + 360) % 360 / 22.5 + 0.5) % 16
+	L.filters += filter(type = "alpha", icon = icon('icons/cutmask.dmi', "[k]"), x = hx + 0.5 - 16, y = hy + 0.5 - 16, flags = keep ? 0 : MASK_INVERSE)
+
+// A dynamic cut along a slash from (x0, y0) to (x1, y1), world px: the limb it crosses is divided along the line; the
+// part past it, and what hangs below, fall as a piece. True if something was cut.
+mob/player/proc/dyn_cut(x0, y0, x1, y1)
+	if(!limbs)
+		return FALSE
+	var/obj/gib_piece/G = new(loc)
+	var/list/r = call_ext(LIB, "byond:BloodCutLimb")(src, x0, y0, x1, y1, G)
+	if(!islist(r))
+		G.loc = null
+		return FALSE
+	var/part = r[1]
+	var/obj/limb/L = limbs[part]
+	G.name = "[name]'s [replacetext(part, "_", " ")]"
+	// The falling end: a copy of the limb, with any earlier cuts, masked to the side past the line.
+	var/obj/limb/C = new
+	C.icon = L.icon
+	C.icon_state = L.icon_state
+	C.layer = L.layer
+	C.appearance_flags = L.appearance_flags
+	C.filters = L.filters
+	cut_mask(C, r[2], r[3], r[4], FALSE)
+	G.vis_contents += C
+	G.limbs[part] = C
+	// The stump keeps the near side.
+	cut_mask(L, r[2], r[3], r[4], TRUE)
+	// What hangs below falls with it.
+	for(var/below in hangs_below[part])
+		var/obj/limb/B = limbs[below]
+		if(!B)
+			continue
+		vis_contents -= B
+		G.vis_contents += B
+		G.limbs[below] = B
+		limbs -= below
+	hurt(25)
+	return TRUE
+
+// Started with -params "selftest=verbs": the first player to join runs every debug verb (those that ask a question
+// through the procs behind their answers), and each step is logged, with the fire objects left after Extinguish.
+var/verbs_tested = FALSE
+
+proc/fire_objects_on_map()
+	var/n = 0
+	for(var/obj/fire/F in world)
+		if(F.loc)
+			n++
+	for(var/obj/fire_light/L in world)
+		if(L.loc)
+			n++
+	return n
+
+proc/verb_selftest(mob/player/P)
+	world.log << "verbs: testing as [P] ([P.client ? "with" : "without"] a client)"
+	P.switch_liquid(); P.switch_liquid(); P.switch_liquid()
+	world.log << "verbs: Switch-liquid x3 ok, now [P.client?.water_mode]"
+	call_ext(LIB, "byond:PourParticles")("water", (P.x - 1) * 32 + 16, (P.y - 1) * 32 + 16, 40)
+	P.clear_water()
+	world.log << "verbs: Clear-water ok: [call_ext(LIB, "byond:LiquidStats")()]"
+	P.toggle_collisions(); P.toggle_collisions()
+	P.toggle_sticky(); P.toggle_sticky()
+	world.log << "verbs: Toggle-collisions, Toggle-sticky ok"
+	P.go_blood(); sleep(2); P.go_water(); sleep(2); P.go_pool(); sleep(2); P.go_spawn(); sleep(2)
+	world.log << "verbs: Go-* ok, back at [P.x],[P.y]"
+	P.hair = "hair_a"
+	P.wear_hair(P.limbs["hair"], 'icons/hair.dmi')
+	world.log << "verbs: Change-hair (wear_hair) ok"
+	call_ext(LIB, "byond:SetColor")("water", "#3080ff")
+	world.log << "verbs: Set-color (SetColor) ok"
+	P.dance(); sleep(10)
+	world.log << "verbs: Dance on: dancing [!!P.dancing], dance view [!!(locate(/obj/dance_view) in P.client?.screen)]"
+	P.dance(); sleep(4)
+	world.log << "verbs: Dance off: dancing [!!P.dancing], dance view [!!(locate(/obj/dance_view) in P.client?.screen)]"
+	var/tinted = 0, blurred = 0
+	for(var/obj/plane_master/M in P.client?.background_masters)
+		if(M.color)
+			tinted++
+		for(var/dm_filter/f in M.filters)
+			if(f.type == "blur")
+				blurred++
+	world.log << "verbs: after the dance: [tinted] masters tinted, [blurred] blurred"
+	P.no(); sleep(10); P.no(); sleep(2)
+	world.log << "verbs: NO open and closed ok"
+	P.add(2, 3)
+	world.log << "verbs: Add ok"
+	// Fire: light a patch of it, let it merge and draw, then put it out.
+	for(var/i in 1 to 60)
+		call_ext(LIB, "byond:FireIgnite")((P.x + 1) * 32 + rand(0, 63), (P.y - 1) * 32 + rand(0, 63))
+	sleep(10)
+	world.log << "verbs: fire lit: [call_ext(LIB, "byond:FireStats")()]; fire objects on the map [fire_objects_on_map()]"
+	P.extinguish()
+	sleep(2)
+	world.log << "verbs: Extinguish: [call_ext(LIB, "byond:FireStats")()]; fire objects on the map [fire_objects_on_map()]"
+	P.simple_fire(); P.simple_fire()
+	world.log << "verbs: Simple-fire x2 ok, see_invisible [P.see_invisible]"
+	P.respawn_dummy()
+	sleep(2)
+	dummy.dismember("r_arm", 0); sleep(5)
+	dummy.explode_part("head"); sleep(5)
+	world.log << "verbs: Gib-dummy (cut off a limb, explode head) ok, dummy dead [dummy.dead]"
+	P.respawn_dummy(); sleep(2)
+	dummy.gib(); sleep(5)
+	world.log << "verbs: Gib-dummy (gib) ok, dummy [dummy ? "left" : "gone"]"
+	P.respawn_dummy(); sleep(2)
+	world.log << "verbs: Respawn-dummy ok, dummy health [dummy.health]"
+	P.clear_blood()
+	world.log << "verbs: Clear-blood ok: [call_ext(LIB, "byond:BloodStats")()]"
+	P.respawn()
+	world.log << "verbs: Respawn while alive refused ok"
+	P.hurt(500)
+	sleep(2)
+	var/client/C = P.client
+	P.respawn()
+	sleep(2)
+	world.log << "verbs: Respawn after dying: new mob [C?.mob != P], old body kept [P.loc ? "yes" : "no"] as [P.name], new health [C?.mob:health]"
+	world.log << "verbs: done"
+
+// Holding a sword reserves the right button for cutting: it never pours.
+client/proc/holds_sword()
+	var/mob/player/P = mob
+	return istype(P) && P.has_sword
+
+// Started with -params "selftest=light": fire is lit by the first player to join, the fire lights on the map and how
+// bright they are are logged, and again after that player dies and respawns.
+proc/fire_lights_report()
+	var/n = 0, lit = 0, total = 0
+	for(var/obj/fire_light/L in world)
+		if(!L.loc)
+			continue
+		n++
+		total += L.alpha
+		if(L.alpha > 0)
+			lit++
+	return "[n] fire lights on the map, [lit] lit, mean alpha [n ? round(total / n) : 0]"
+
+proc/fov_images(client/C)
+	var/n = 0
+	for(var/image/I in C?.images)
+		if(I.plane == FOV_PLANE)
+			n++
+	return n
+
+proc/dark_spot()
+	for(var/turf/floor/T in world)
+		if(T.x > 3 && T.y > 3 && !(locate(/obj/lamp) in range(7, T)) && abs(T.x - CENTER) > 8)
+			return T
+	return locate(CENTER, CENTER, 1)
+
+proc/light_selftest(mob/player/P)
+	var/turf/dark = dark_spot()
+	P.loc = dark
+	sleep(5)
+	for(var/i in 1 to 40)
+		call_ext(LIB, "byond:FireIgnite")((P.x + 1) * 32 + rand(0, 63), (P.y - 1) * 32 + rand(0, 63))
+	sleep(20)
+	world.log << "light: before respawn: [fire_lights_report()]; FOV images in the client [fov_images(P.client)]"
+	world.log << "light: SHOT1"
+	sleep(30)
+	call_ext(LIB, "byond:FireClear")()
+	var/client/C = P.client
+	P.hurt(500)
+	sleep(2)
+	P.respawn()
+	sleep(10)
+	var/mob/player/Q = C.mob
+	Q.loc = dark
+	sleep(5)
+	for(var/i in 1 to 40)
+		call_ext(LIB, "byond:FireIgnite")((Q.x + 1) * 32 + rand(0, 63), (Q.y - 1) * 32 + rand(0, 63))
+	sleep(20)
+	world.log << "light: after respawn: [fire_lights_report()]; planes on the client: [length(C.screen)] screen objects; FOV images in the client [fov_images(C)]"
+	world.log << "light: SHOT2"
+	sleep(30)
+	world.log << "light: done"
+
+// A client's screen (plane masters, the light map's backdrop, the FPS counter, the click catcher) is set up once, the
+// first time it logs in: it stays when the client moves to another mob (a respawn), and doubling the plane masters
+// would draw their planes twice (the light map among them).
+client/var/screen_ready = FALSE
+
+client/proc/setup_screen()
+	if(screen_ready)
+		return
+	screen_ready = TRUE
+	screen += new /obj/plane_master/water_edge
+	screen += new /obj/plane_master/gore_pool
+	add_background_masters()
+	screen += new /obj/plane_master/player_lower
+	screen += new /obj/plane_master/water_over
+	screen += new /obj/plane_master/lighting
+	screen += new /obj/lighting_backdrop
+	screen += new /obj/plane_master/fire
+	screen += fps_counter
+	screen += new /obj/click_catcher
+
+// --- Wading ---
+// A player in water is drawn with the water over their lower body, from the water itself: the players' lower bodies
+// are drawn on PLAYER_PLANE, which also renders into "lower_body"; every water droplet has a copy on WATER_OVER_PLANE,
+// whose master masks it with "lower_body", so the water shows over legs and nowhere else; the upper body is drawn
+// over that. At a pond's edge only the leg in it is covered, and deep water, more opaque, covers more.
+obj/plane_master/player_lower
+	appearance_flags = PLANE_MASTER
+	plane = PLAYER_PLANE
+	screen_loc = "1,1"
+	render_target = "lower_body"
+
+obj/plane_master/water_over
+	appearance_flags = PLANE_MASTER
+	plane = WATER_OVER_PLANE
+	screen_loc = "1,1"
+
+obj/plane_master/water_over/New()
+	..()
+	filters += filter(type = "alpha", render_source = "lower_body")
+
+
+// Media that is not part of the repository (see README, "Media"): loaded at run time when the file is there, else null,
+// and whatever uses it goes without (no song, a blank background).
+proc/media(path)
+	return fexists(path) ? file(path) : null
