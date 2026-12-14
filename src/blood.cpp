@@ -82,7 +82,7 @@ constexpr int kFloorEvery = 2;               // the floor steps every other tick
 constexpr float kParcel = 0.15f;             // ml an airborne parcel carries
 constexpr int kDropCap = 450;
 constexpr int kStainCap = 1600;
-constexpr int kMaxCuts = 2;           // dynamic cuts a limb can take
+constexpr int kMaxCuts = 6;           // dynamic cuts a limb can take
 
 float carreau(float shear) {
     return kMuInf + (kMu0 - kMuInf) * std::pow(1 + (kLambda * shear) * (kLambda * shear), (kN - 1) / 2);
@@ -187,6 +187,7 @@ struct Body {
     float ta = 1, tb = 0, tc = 0, td = 0, te = 1, tf = 0;
     bool dead = false;
     bool burnable = false;   // fire chars its skin (not the players)
+    bool shielded = false;   // Infinity: nothing reaches it (no cuts, blows or bullet wounds)
     uint8_t mask[kS * kS];   // which sprite cells this body still has (parts can be severed or destroyed)
     // A severed piece: it moves itself (thrown, falling, bouncing, sliding, spinning) instead of following a mob.
     bool piece = false, resting = false;
@@ -649,8 +650,15 @@ void stepBullets() {
                 u.energy = 0, u.wall = true;
                 break;
             }
+            float fax, fay;
+            if (forces::any() && forces::sample(u.x, u.y, fax, fay)) {  // a stasis field stops a bullet dead
+                CByondValue args[2] = {num(u.x), num(u.y)}, ret;
+                Byond_CallProcByStrId(&u.obj, procImpact, args, 2, &ret);
+                u.energy = 0, u.wall = true;
+                break;
+            }
             for (Body* b : bodies) {
-                if (b->id == u.shooter || !b->placed) continue;
+                if (b->id == u.shooter || !b->placed || b->shielded) continue;
                 if (std::find(u.hit.begin(), u.hit.end(), b->id) != u.hit.end()) continue;
                 if (spriteCell(*b, u.x, u.y) >= 0) {
                     u.hit.push_back(b->id);
@@ -894,7 +902,16 @@ void feet(Body& b) {
 }
 
 void stepDrops() {
+    const bool fields = forces::any();
     for (Drop& p : drops) {
+        if (fields) {  // the powers' force fields (px a tick^2 to m/s a tick); stasis holds a drop in the air
+            float ax, ay;
+            if (forces::sample(p.x / kM, p.y / kM, ax, ay)) {
+                p.vx = p.vy = p.vz = 0;
+                continue;
+            }
+            p.vx += ax * kM * kFps, p.vy += ay * kM * kFps;
+        }
         // Semi-implicit Euler: quadratic drag a = -g |v| v / vt^2 (so a drop falling at vt feels no net force).
         float vt = terminal(p.d);
         float speed = std::sqrt(p.vx * p.vx + p.vy * p.vy + p.vz * p.vz);
@@ -1135,6 +1152,14 @@ void pieceTransform(Body& p) {
 void stepPieces() {
     for (Body* p : bodies) {
         if (!p->piece) continue;
+        if (forces::any()) {  // fields push pieces too (a pull wakes a resting one); stasis holds them
+            float ax, ay;
+            if (forces::sample(p->px, p->py, ax, ay)) {
+                p->pvx = p->pvy = p->pvz = 0;
+                continue;
+            }
+            if (ax * ax + ay * ay > 1e-3f) p->resting = false, p->pvx += ax * kFps, p->pvy += ay * kFps;
+        }
         if (!p->resting) {
             float dt = kDt;
             p->pvz -= kGpx * dt;
@@ -1280,7 +1305,7 @@ void removeBody(const CByondValue& mob) {
 std::string cut(const CByondValue& attacker, const CByondValue& target, float mx, float my, float reach) {
     Body* b = bodyOf(uid(&target));
     CByondPixLoc a;
-    if (!b || !b->placed || !Byond_BoundPixLoc(&attacker, 0, &a) || a.z == 0) return "";
+    if (!b || !b->placed || b->shielded || !Byond_BoundPixLoc(&attacker, 0, &a) || a.z == 0) return "";
     float cx = b->ox + 16, cy = b->oy + 16, ax = a.x - 1, ay = a.y - 1;
     if (std::hypot(cx - ax, cy - ay) > reach) return "";
     // The mouse's pixel on the body (a pixel's slack, so the edge of a limb still counts).
@@ -1321,7 +1346,7 @@ bool blunt(const CByondValue& attacker, const CByondValue& target, float mx, flo
            float& hx, float& hy, float& angle) {
     Body* b = bodyOf(uid(&target));
     CByondPixLoc a;
-    if (!b || !b->placed || !Byond_BoundPixLoc(&attacker, 0, &a) || a.z == 0) return false;
+    if (!b || !b->placed || b->shielded || !Byond_BoundPixLoc(&attacker, 0, &a) || a.z == 0) return false;
     float cx = b->ox + 16, cy = b->oy + 16, ax = a.x - 1, ay = a.y - 1;
     if (std::hypot(cx - ax, cy - ay) > reach) return false;
     int hit = -1;
@@ -1532,6 +1557,67 @@ std::string cutLimb(const CByondValue& mob, float x0, float y0, float x1, float 
     hx = px, hy = py, angle = std::atan2(ny, nx) * 57.2958f;
     return partNames[part];
 }
+// A slice clean through a body (or a piece) along the line (x0, y0)-(x1, y1), world px: the side with less of the body
+// falls as a new piece (pieceObj). Every part the line divides is masked on both sides by DM (out: split), the parts
+// wholly on the falling side move to the piece (out: whole). A limb takes at most kMaxSlices masks; a shielded body,
+// none unless pierce. False if the line misses or only grazes it.
+constexpr int kMaxSlices = 6;
+bool slice(const CByondValue& mob, float x0, float y0, float x1, float y1, const CByondValue& pieceObj, float force,
+           bool pierce, float& hx, float& hy, float& angle, std::vector<std::string>& split, std::vector<std::string>& whole) {
+    Body* b = bodyOf(uid(&mob));
+    if (!b || !b->placed || (b->shielded && !pierce)) return false;
+    float sx0, sy0, sx1, sy1;
+    b->toSprite(x0 - 1, y0 - 1, sx0, sy0);
+    b->toSprite(x1 - 1, y1 - 1, sx1, sy1);
+    float len = std::hypot(sx1 - sx0, sy1 - sy0);
+    if (len < 1) return false;
+    float dx = (sx1 - sx0) / len, dy = (sy1 - sy0) / len, nx = -dy, ny = dx;
+    // Which side each cell is on, and whether the segment really passes through the body (not just its line).
+    int side[2] = {}, perPart[2][16] = {};
+    bool crosses = false;
+    std::vector<int> face;  // the cells the cut passes through: where the blood sprays from
+    for (int i = 0; i < kS * kS; i++) {
+        if (!b->mask[i]) continue;
+        float cx = i % kS + 0.5f - sx0, cy = i / kS + 0.5f - sy0;
+        float along = cx * dx + cy * dy, across = cx * nx + cy * ny;
+        int s = across > 0;
+        side[s]++, perPart[s][owner[i]]++;
+        if (std::abs(across) < 0.8f && along >= -1 && along <= len + 1) crosses = true, face.push_back(i);
+    }
+    if (!crosses || side[0] < 6 || side[1] < 6) return false;
+    int fall = side[1] < side[0] ? 1 : 0;
+    for (int k = 0; k < partCount; k++)
+        if (perPart[0][k] && perPart[1][k] && b->cuts[k] >= kMaxSlices) return false;  // no more masks on it
+    std::vector<int> cells;
+    for (int i = 0; i < kS * kS; i++) {
+        if (!b->mask[i]) continue;
+        float across = (i % kS + 0.5f - sx0) * nx + (i / kS + 0.5f - sy0) * ny;
+        if ((across > 0) == bool(fall)) cells.push_back(i);
+    }
+    bool torso = false;
+    for (int k = 0; k < partCount; k++) {
+        if (!perPart[fall][k]) continue;
+        const std::string& n = partNames[k];
+        if (perPart[1 - fall][k]) split.push_back(n), b->cuts[k]++;
+        else whole.push_back(n);
+        if (n == "chest" || n == "groin") torso = true;
+    }
+    // The mask's edge through the point of the line nearest the sprite's middle; the cut-off side toward the fall.
+    float t = (16 - sx0) * dx + (16 - sy0) * dy;
+    hx = sx0 + dx * t, hy = sy0 + dy * t;
+    angle = std::atan2(fall ? ny : -ny, fall ? nx : -nx) * 57.2958f;
+    Body* p = severCells(b, cells, pieceObj, force, torso, true);
+    // Blood: it sprays from all along both cut faces, out of the cut, and over whoever stands near.
+    float out = std::atan2(fall ? ny : -ny, fall ? nx : -nx);  // sprite space: from the kept side toward the fall
+    for (size_t k = 0; k < face.size(); k += 2) {
+        int cx = face[k] % kS, cy = face[k] / kS;
+        spatter(*b, cx, cy, 5, out, 1.2f, 1.5f, 7.5f);
+        spatter(*p, cx, cy, 4, out + 3.1416f, 1.2f, 1.5f, 7.5f);
+    }
+    if (!face.empty()) splashBystanders(*b, face[face.size() / 2] % kS, face[face.size() / 2] / kS, 10, 2.5f * kTilePx);
+    return true;
+}
+
 bool destroy(const CByondValue& mob, const std::vector<std::string>& parts) {
     Body* b = bodyOf(uid(&mob));
     if (!b || !b->placed) return false;
@@ -1625,6 +1711,89 @@ void clearAll() {
     ledger = Ledger{};
 }
 
+std::vector<Near> bodiesNear(float x, float y, float r) {
+    std::vector<Near> out;
+    for (Body* b : bodies) {
+        if (!b->placed) continue;
+        float cx, cy;
+        b->toWorld(16, 14, cx, cy);
+        cy += b->lift;
+        float d = std::hypot(cx - x, cy - y);
+        if (d < r) out.push_back({b->mob, d, cx, cy, b->piece, b->dead, b->id});
+    }
+    return out;
+}
+
+void eraseDisc(float x, float y, float r, u4c exclude) {
+    static const u4c procErased = Byond_AddGetStrId("erased");
+    for (size_t k = 0; k < bodies.size(); k++) {
+        Body* b = bodies[k];
+        if (!b->placed || b->id == exclude || b->shielded) continue;
+        float sx, sy;
+        b->toSprite(x, y - b->lift, sx, sy);
+        if (sx < -r || sy < -r || sx > kS + r || sy > kS + r) continue;
+        // The disc in sprite space (the transform keeps scale, so the radius stays r).
+        std::vector<uint8_t> gone(kS * kS, 0);
+        bool any = false, touched[16] = {};
+        for (int i = 0; i < kS * kS; i++) {
+            if (!b->mask[i]) continue;
+            float ex = i % kS + 0.5f - sx, ey = i / kS + 0.5f - sy;
+            if (ex * ex + ey * ey >= r * r) continue;
+            Cell& c = b->cells[i];
+            ledger.lost += c.v + c.f + c.c + c.d;
+            drain(*b, owner[i], b->partVol[owner[i]] / std::max(1, (int)std::count(b->mask, b->mask + kS * kS, 1)));
+            if (c.made) ByondValue_DecRef(&c.obj);  // its limb is masked there now
+            c = Cell{};
+            b->mask[i] = 0, gone[i] = 1, any = true, touched[owner[i]] = true;
+        }
+        if (!any) continue;
+        std::erase_if(b->wounds, [&](const Wound& w) { return gone[w.y * kS + w.x]; });
+        float bx, by;
+        b->toWorld(16, 16, bx, by);
+        openSeam(*b, seam(*b, gone), bx - x, by - y, 4);
+        // What is still joined to the torso (chest and groin) stays; the parts with nothing joined fall off.
+        std::vector<uint8_t> reach(kS * kS, 0);
+        std::vector<int> queue;
+        for (int i = 0; i < kS * kS; i++)
+            if (b->mask[i] && (partNames[owner[i]] == "chest" || partNames[owner[i]] == "groin")) reach[i] = 1, queue.push_back(i);
+        for (size_t q = 0; q < queue.size(); q++) {
+            int i = queue[q], cx = i % kS, cy = i / kS;
+            for (auto [dx, dy] : {std::pair{1, 0}, {-1, 0}, {0, 1}, {0, -1}}) {
+                int nx = cx + dx, ny = cy + dy, j = ny * kS + nx;
+                if (b->has(nx, ny) && !reach[j]) reach[j] = 1, queue.push_back(j);
+            }
+        }
+        int partCells[16] = {}, partLeft[16] = {}, partReached[16] = {};
+        for (int i = 0; i < kS * kS; i++)
+            if (owner[i] >= 0) {
+                partCells[owner[i]]++;
+                if (b->mask[i]) partLeft[owner[i]]++, partReached[owner[i]] += reach[i];
+            }
+        std::vector<CByondValue> affectedV, detachedV;
+        bool torsoLeft = false;
+        for (int p = 0; p < partCount; p++) {
+            const std::string& n = partNames[p];
+            if (n == "chest" || n == "groin") torsoLeft |= partLeft[p] > 0;
+            if (touched[p]) affectedV.push_back(str(n.c_str()));
+            // A part with pixels left but none joined to the torso falls (with no torso left, nothing falls: all is
+            // already apart).
+            if (partLeft[p] > 0 && partReached[p] == 0 && !b->piece) detachedV.push_back(str(n.c_str()));
+        }
+        CByondValue affected = nullValue(), detached = nullValue();
+        Byond_CreateList(&affected), Byond_CreateList(&detached);
+        if (!affectedV.empty()) Byond_WriteList(&affected, affectedV.data(), u4c(affectedV.size()));
+        if (!detachedV.empty()) Byond_WriteList(&detached, detachedV.data(), u4c(detachedV.size()));
+        auto frac = [&](const char* name) {
+            for (int p = 0; p < partCount; p++)
+                if (partNames[p] == name) return partCells[p] ? float(partLeft[p]) / partCells[p] : 1.f;
+            return 1.f;
+        };
+        CByondValue args[7] = {num(sx), num(sy), num(r), affected, detached, num(frac("head")), num(frac("chest"))}, ret;
+        Byond_CallProcByStrId(&b->mob, procErased, args, 7, &ret);
+        (void)torsoLeft;
+    }
+}
+
 void burst(const CByondValue& mob, int n) {
     Body* b = bodyOf(uid(&mob));
     if (!b || !b->placed) return;
@@ -1651,6 +1820,10 @@ void setTransform(const CByondValue& mob, const float m[6], bool dead) {
     if (!b) return;
     b->setTransform(m[0], m[1], m[2], m[3], m[4], m[5]);
     b->dead = dead;
+}
+
+void setShield(const CByondValue& mob, bool on) {
+    if (Body* b = bodyOf(uid(&mob))) b->shielded = on;
 }
 
 float volume(const CByondValue& mob) {

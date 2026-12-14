@@ -32,6 +32,14 @@
 // icons/bubble.png     16x16 a bubble: a thin white ring with a faint fill and a highlight (tinted in game).
 // icons/droplet_blood.png 16x16 a blood droplet: a 7 px solid core with a short soft edge, 10 px across.
 // icons/sword.png      32x32 a sword (on the floor, and smaller in a hand).
+// icons/energy.png     16x16 an energy droplet (the powers' fluid; tinted red, blue or purple in game).
+// icons/holemask.dmi   96x96 masks with a hole of radius 2..40: where the erasing sphere took a body.
+// icons/field_lines.dmi 96x96 looping force-field streaks, "out" and "in".
+// icons/sukuna_finger.png, slash.png, cleave_mark.png, flame_bow.dmi, flame_arrow.dmi, shock_ring.png: Sukuna's.
+// icons/orb_hole.dmi   96x96 Hollow Purple's black hole: horizon, photon ring, turning accretion arms.
+// icons/orb_core.png   64x64 a power's solid core (tinted in game).
+// icons/limitless.png  32x32 the item that gives the powers.
+// icons/grass.dmi      32x32 four grass variants for the open field.
 // icons/cutmask.dmi    96x96 half-plane masks at 16 angles: where a dynamic cut divides a limb.
 // icons/air.png        14x3 soft white streak: a puff of the air blower's wind, for BYOND's particle system.
 // icons/lamp.png        32x32 a floor lamp seen from above: a dark metal ring round a white bulb (tinted in game).
@@ -576,6 +584,282 @@ int main(int argc, char** argv) {
     for (int t = 1; t <= 5; t++) sp(9 - t, 9 - t, {104, 64, 36, 255}), sp(10 - t, 9 - t, {84, 50, 28, 255});  // grip
     sp(3, 3, {196, 160, 70, 255});                     // pommel
     ok &= writePng(out + "/sword.png", 32, 32, sword);
+    // The powers. An energy droplet: 16x16, a white-hot middle in a soft halo (tinted and added in game).
+    {
+        Image e(16 * 16);
+        for (int y = 0; y < 16; y++)
+            for (int x = 0; x < 16; x++) {
+                float d = std::hypot(x + 0.5f - 8, y + 0.5f - 8) / 6.5f;
+                float a = std::clamp(1 - d, 0.f, 1.f);
+                e[size_t(y) * 16 + x] = {255, 255, 255, uint8_t(255 * std::pow(a, 1.3f))};
+            }
+        ok &= writePng(out + "/energy.png", 16, 16, e);
+    }
+    // Hole masks for the erasing sphere (alpha filter): 96x96, opaque but for a disc of radius r (state "r", 2..40)
+    // in the middle: the limb keeps all but the disc.
+    {
+        std::vector<std::pair<std::string, std::vector<Image>>> holes;
+        for (int r = 2; r <= 40; r += 2) {
+            Image m(96 * 96);
+            for (int y = 0; y < 96; y++)
+                for (int x = 0; x < 96; x++) {
+                    float d = std::hypot(x + 0.5f - 48, y + 0.5f - 48);
+                    m[size_t(y) * 96 + x] = {255, 255, 255, uint8_t(d < r ? 0 : 255)};
+                }
+            holes.push_back({std::to_string(r), {m}});
+        }
+        ok &= writeDmi(out + "/holemask.dmi", holes, 96, 96);
+    }
+    // Force-field lines: faint streaks round a field, looping. "out": streaming out from the middle (Infinity); "in":
+    // streaming in, curving (Blue's vortex). 96x96, 12 frames.
+    {
+        std::vector<std::pair<std::string, std::vector<Image>>> lines;
+        for (int dir = 0; dir < 2; dir++) {
+            std::mt19937 r(700 + dir);
+            std::uniform_real_distribution<float> u(0, 1);
+            struct L { float a, phase, len; };
+            std::vector<L> ls;
+            // Crisp 1 px lines (no fading blur along them, only at their two ends), 24 of them, shooting out from the
+            // middle (or, "in", curving into it), each at its own point of the loop.
+            for (int k = 0; k < 24; k++) ls.push_back({k * 6.2832f / 24 + u(r) * 0.2f, u(r), 9 + u(r) * 9});
+            std::vector<Image> frames;
+            for (int f = 0; f < 12; f++) {
+                Image img(96 * 96);
+                for (const L& l : ls) {
+                    float t = std::fmod(l.phase + f / 12.f, 1.f);
+                    float rad = dir == 0 ? 14 + t * 32 : 46 - t * 32;  // out: 14 -> 46; in: 46 -> 14
+                    float life = std::min(1.f, std::min(t, 1 - t) * 6);  // in and out over the first and last sixth
+                    for (float s = 0; s < l.len; s += 0.35f) {
+                        float rr = rad + (dir == 0 ? -s : s), a = l.a + (dir == 1 ? (46 - rr) * 0.03f : 0);
+                        if (rr < 12 || rr > 47) continue;
+                        int x = int(std::lround(48 + std::cos(a) * rr)), y = int(std::lround(48 + std::sin(a) * rr));
+                        float end = std::min(1.f, std::min(s, l.len - s) / 2);  // the ends taper over 2 px
+                        Px& p = img[size_t(95 - y) * 96 + x];
+                        p = {255, 255, 255, uint8_t(std::max<int>(p.a, int(235 * life * (0.4f + 0.6f * end))))};
+                    }
+                }
+                frames.push_back(std::move(img));
+            }
+            lines.push_back({dir == 0 ? "out" : "in", frames});
+        }
+        const char* saved = kDelay;
+        kDelay = "0.6";
+        ok &= writeDmi(out + "/field_lines.dmi", lines, 96, 96);
+        kDelay = saved;
+    }
+    // An orb's core: a solid disc with a soft rim (tinted in game), so a power's middle is a solid colour and only its
+    // outside is loose energy. 64x64, opaque to radius 18, fading out by 30.
+    {
+        Image c(64 * 64);
+        for (int y = 0; y < 64; y++)
+            for (int x = 0; x < 64; x++) {
+                float d = std::hypot(x + 0.5f - 32, y + 0.5f - 32);
+                float a = std::clamp((30 - d) / 12, 0.f, 1.f);
+                float lift = std::clamp(1 - d / 14, 0.f, 1.f) * 0.5f;  // a brighter heart
+                c[size_t(y) * 64 + x] = {uint8_t(200 + 55 * lift), uint8_t(200 + 55 * lift), uint8_t(200 + 55 * lift), uint8_t(255 * a)};
+            }
+        ok &= writePng(out + "/orb_core.png", 64, 64, c);
+    }
+    // Hollow Purple's middle: a black hole. A black event horizon (radius 18), a thin bright photon ring round it, and
+    // purple accretion arms spiralling round that out to 44 px, turning over the 16 frames. 96x96, baked colours.
+    {
+        std::vector<Image> frames;
+        for (int f = 0; f < 16; f++) {
+            Image img(96 * 96);
+            float phase = f * 6.28318f / 16;
+            for (int y = 0; y < 96; y++)
+                for (int x = 0; x < 96; x++) {
+                    float dx = x + 0.5f - 48, dy = y + 0.5f - 48, r = std::hypot(dx, dy), th = std::atan2(dy, dx);
+                    float R = 0, G = 0, B = 0, A = 0;
+                    // the accretion disc: two spiral arms, brighter near the ring
+                    if (r > 19 && r < 46) {
+                        float arm = 0.5f + 0.5f * std::cos(2 * th - 0.22f * r + phase);
+                        float fall = std::pow(std::clamp((46 - r) / 24, 0.f, 1.f), 1.5f);
+                        float a = fall * (0.35f + 0.65f * arm * arm);
+                        float hot = std::clamp((30 - r) / 10, 0.f, 1.f);  // inner disc hotter: toward pink-white
+                        R = 150 + 90 * hot, G = 40 + 120 * hot * arm, B = 255;
+                        A = a;
+                    }
+                    // the photon ring: a thin bright ring hugging the horizon
+                    float ring = std::exp(-((r - 20.5f) * (r - 20.5f)) / 1.6f);
+                    if (ring > 0.02f) {
+                        float w = std::clamp(ring, 0.f, 1.f);
+                        R = R * (1 - w) + 250 * w, G = G * (1 - w) + 225 * w, B = B * (1 - w) + 255 * w;
+                        A = std::max(A, w);
+                    }
+                    // the horizon: black, over everything inside it, with a soft 1.5 px edge
+                    float hole = std::clamp((19.5f - r) / 1.5f, 0.f, 1.f);
+                    if (hole > 0) {
+                        R *= 1 - hole, G *= 1 - hole, B *= 1 - hole;
+                        A = std::max(A, hole);
+                    }
+                    img[size_t(95 - y) * 96 + x] = {uint8_t(std::clamp(R, 0.f, 255.f)), uint8_t(std::clamp(G, 0.f, 255.f)),
+                                                    uint8_t(std::clamp(B, 0.f, 255.f)), uint8_t(255 * std::clamp(A, 0.f, 1.f))};
+                }
+            frames.push_back(std::move(img));
+        }
+        const char* saved = kDelay;
+        kDelay = "0.5";
+        ok &= writeDmi(out + "/orb_hole.dmi", {{"hole", frames}}, 96, 96);
+        kDelay = saved;
+    }
+    // ---- Sukuna ----
+    // Sukuna's Finger: a withered, grey-brown finger lying on its side (knuckle creases, a black nail), 32x32.
+    {
+        Image f(32 * 32);
+        auto put = [&](int x, int y, Px c) { if (x >= 0 && y >= 0 && x < 32 && y < 32) f[size_t(y) * 32 + x] = c; };
+        for (int x = 6; x <= 26; x++) {
+            float t = (x - 6) / 20.f;
+            float mid = 17 + std::sin(t * 3.1f) * 2.2f;           // a slight curl
+            float half = 3.2f - 0.9f * t + (std::abs(x - 13) < 1 || std::abs(x - 20) < 1 ? 0.5f : 0);  // knuckles swell
+            for (int y = int(mid - half - 1); y <= int(mid + half + 1); y++) {
+                float d = std::abs(y + 0.5f - mid) / half;
+                if (d > 1.05f) continue;
+                float shade = 0.75f + 0.25f * (1 - d) - (y + 0.5f > mid ? 0.15f * d : 0);
+                Px c{uint8_t(150 * shade), uint8_t(118 * shade), uint8_t(98 * shade), 255};
+                if (d > 0.85f) c = {70, 45, 40, 255};                                  // outline
+                if ((x == 13 || x == 20) && d < 0.8f && y % 2) c = {95, 65, 55, 255};  // creases
+                if (x >= 24 && y + 0.5f < mid) c = {25, 18, 20, 255};                 // the black nail
+                put(x, y, c);
+            }
+        }
+        for (int y = 14; y <= 20; y++) put(5, y, {120, 40, 40, 255});  // the torn end, raw
+        ok &= writePng(out + "/sukuna_finger.png", 32, 32, f);
+    }
+    // A slash: a lens of white-hot light with a red glow round it, 256x24 (stretched and turned in game).
+    {
+        Image sl(256 * 24);
+        for (int y = 0; y < 24; y++)
+            for (int x = 0; x < 256; x++) {
+                float t = (x + 0.5f) / 256, w = std::sqrt(std::max(0.f, 1 - (2 * t - 1) * (2 * t - 1)));  // lens
+                float d = std::abs(y + 0.5f - 12) / 12;
+                float core = std::clamp((w * 0.22f - d) / 0.06f, 0.f, 1.f);
+                float glow = std::exp(-(d * d) / (0.08f * w * w + 0.002f)) * w;
+                float a = std::max(core, glow * 0.8f);
+                float wr = 255, wg = 40 + 215 * core, wb = 50 + 205 * core;
+                sl[size_t(y) * 256 + x] = {uint8_t(wr), uint8_t(wg), uint8_t(wb), uint8_t(255 * std::clamp(a, 0.f, 1.f))};
+            }
+        ok &= writePng(out + "/slash.png", 256, 24, sl);
+    }
+    // Cleave's mark: a net of thin red lines over a body, 64x64, brightest in the middle.
+    {
+        Image m(64 * 64);
+        for (int y = 0; y < 64; y++)
+            for (int x = 0; x < 64; x++) {
+                float cx = x + 0.5f - 32, cy = y + 0.5f - 32, r = std::hypot(cx, cy);
+                float fade = std::clamp(1 - r / 31, 0.f, 1.f);
+                float a = 0;
+                for (float ang : {0.3f, 1.35f, 2.4f}) {  // three sets of parallel lines, crossing
+                    float u = cx * std::cos(ang) + cy * std::sin(ang);
+                    float k = std::abs(std::fmod(std::abs(u) + 5, 10.f) - 5);
+                    a = std::max(a, std::clamp(1 - k / 0.8f, 0.f, 1.f));
+                }
+                m[size_t(y) * 64 + x] = {255, 50, 60, uint8_t(255 * a * fade)};
+            }
+        ok &= writePng(out + "/cleave_mark.png", 64, 64, m);
+    }
+    // Divine Flame: a bow of fire (an arc, its string, a nocked arrow), 64x64, facing east; and the loosed arrow, 64x16.
+    // 4 frames each of flicker.
+    {
+        std::vector<Image> bow, arrow, arcs, nocked;
+        for (int f = 0; f < 4; f++) {
+            std::mt19937 r(900 + f);
+            std::uniform_real_distribution<float> u(0, 1);
+            Image b(64 * 64), a(64 * 16), arc(64 * 64), nock(64 * 64);
+            auto flame = [&](Image& img, int W, int H, float x, float y, float rad, float heat) {
+                for (int yy = int(y - rad - 1); yy <= int(y + rad + 1); yy++)
+                    for (int xx = int(x - rad - 1); xx <= int(x + rad + 1); xx++) {
+                        if (xx < 0 || yy < 0 || xx >= W || yy >= H) continue;
+                        float d = std::hypot(xx + 0.5f - x, yy + 0.5f - y) / rad;
+                        if (d > 1) continue;
+                        float h = heat * (1 - d);
+                        Px c{255, uint8_t(std::clamp(60 + 200 * h, 0.f, 255.f)), uint8_t(std::clamp(255 * (h - 0.6f) * 2, 0.f, 255.f)),
+                             uint8_t(std::clamp(255 * (1.3f - d), 0.f, 255.f))};
+                        Px& p = img[size_t(yy) * W + xx];
+                        if (c.a > p.a || c.g > p.g) p = c;
+                    }
+            };
+            for (float t = -1; t <= 1; t += 0.04f) {  // the bow: an arc bulging forward (east), from top to bottom
+                float x = 30 + 14 * std::cos(t * 1.25f) - 2, y = 32 + 26 * std::sin(t * 1.25f);
+                float jx = u(r) - 0.5f, rad = 2.2f + u(r) * 1.4f, heat = 0.8f + 0.2f * u(r);
+                flame(b, 64, 64, x + jx, y, rad, heat);
+                flame(arc, 64, 64, x + jx, y, rad, heat);  // the arc alone: the string and the arrow are drawn apart
+            }
+            for (float x = 0; x <= 40; x += 1.0f)  // the nocked arrow alone: its tail at x 0, its head at 34..40
+                flame(nock, 64, 64, x, 32 + (u(r) - 0.5f) * 0.8f, x > 33 ? 3.2f : 1.5f, x > 33 ? 1.15f : 0.85f);
+            for (float t = 0; t <= 1; t += 0.05f) {  // the string, drawn back to the nock
+                float yTop = 32 + 26 * std::sin(1.25f), x0 = 30 + 14 * std::cos(1.25f) - 2;
+                flame(b, 64, 64, x0 + (16 - x0) * (1 - std::abs(2 * t - 1)), yTop + (32 - 26 * std::sin(1.25f) - yTop) * t, 1.1f, 0.6f);
+            }
+            for (float x = 14; x <= 60; x += 1.2f)  // the arrow, nocked, hottest at its head
+                flame(b, 64, 64, x, 32 + (u(r) - 0.5f) * 0.8f, x > 52 ? 3.2f : 1.6f, x > 52 ? 1.1f : 0.85f);
+            for (float x = 2; x <= 62; x += 1.0f) {  // the loose arrow: a streak, a hot head, a ragged tail
+                float tail = (62 - x) / 60;
+                flame(a, 64, 16, x, 8 + (u(r) - 0.5f) * 2 * tail, x > 52 ? 4.f : 1.4f + 2.2f * tail * u(r), x > 52 ? 1.2f : 0.9f - 0.4f * tail);
+            }
+            bow.push_back(std::move(b)), arrow.push_back(std::move(a)), arcs.push_back(std::move(arc)), nocked.push_back(std::move(nock));
+        }
+        const char* saved = kDelay;
+        kDelay = "0.6";
+        ok &= writeDmi(out + "/flame_bow.dmi", {{"bow", bow}, {"arc", arcs}, {"nocked", nocked}}, 64, 64);
+        ok &= writeDmi(out + "/flame_arrow.dmi", {{"arrow", arrow}}, 64, 16);
+        kDelay = saved;
+    }
+    // A shock ring: a thin bright ring, 128x128 (scaled up and faded in game).
+    {
+        Image ring(128 * 128);
+        for (int y = 0; y < 128; y++)
+            for (int x = 0; x < 128; x++) {
+                float r = std::hypot(x + 0.5f - 64, y + 0.5f - 64);
+                float a = std::exp(-((r - 58) * (r - 58)) / 10) + 0.25f * std::exp(-((r - 52) * (r - 52)) / 40);
+                ring[size_t(y) * 128 + x] = {255, 230, 200, uint8_t(255 * std::clamp(a, 0.f, 1.f))};
+            }
+        ok &= writePng(out + "/shock_ring.png", 128, 128, ring);
+    }
+    // The Limitless item: a purple orb with a bright core and a faint ring, on the ground.
+    {
+        Image it(32 * 32);
+        for (int y = 0; y < 32; y++)
+            for (int x = 0; x < 32; x++) {
+                float d = std::hypot(x + 0.5f - 16, y + 0.5f - 16);
+                float core = std::clamp(1 - d / 9, 0.f, 1.f), ring = std::max(0.f, 1 - std::abs(d - 12) / 1.2f);
+                float a = std::max(core, ring * 0.7f);
+                if (a <= 0) continue;
+                float w = core * core;  // white in the middle
+                it[size_t(y) * 32 + x] = {uint8_t(170 + 85 * w), uint8_t(70 + 185 * w), uint8_t(255), uint8_t(255 * a)};
+            }
+        ok &= writePng(out + "/limitless.png", 32, 32, it);
+    }
+    // Grass for the open field: four variants of a mottled green ground with blades and the odd flower, so a field of
+    // them does not tile visibly.
+    {
+        std::vector<std::pair<std::string, std::vector<Image>>> grass;
+        for (int v = 0; v < 4; v++) {
+            std::mt19937 r(500 + v);
+            std::uniform_real_distribution<float> u(0, 1);
+            Image g(32 * 32);
+            for (int y = 0; y < 32; y++)
+                for (int x = 0; x < 32; x++) {
+                    // Low-frequency mottling (wrapping so tiles join) plus per-pixel noise.
+                    float m = 0.5f + 0.25f * std::sin((x + v * 7) * 6.2832f / 32) * std::cos((y + v * 3) * 6.2832f / 16) +
+                              0.15f * u(r);
+                    g[size_t(y) * 32 + x] = {uint8_t(46 + 26 * m), uint8_t(92 + 46 * m), uint8_t(38 + 16 * m), 255};
+                }
+            for (int b = 0; b < 26; b++) {  // blades: 2-3 px strokes, lighter
+                int x = int(u(r) * 32), y = int(u(r) * 30), len = 2 + int(u(r) * 2);
+                for (int k = 0; k < len; k++) g[size_t((y + k) % 32) * 32 + (x + (k == len - 1 && u(r) < 0.5f ? 1 : 0)) % 32] = {96, 168, 70, 255};
+            }
+            if (u(r) < 0.6f) {  // a flower
+                int x = 2 + int(u(r) * 28), y = 2 + int(u(r) * 28);
+                Px petal = u(r) < 0.5f ? Px{238, 226, 120, 255} : Px{220, 160, 230, 255};
+                g[size_t(y) * 32 + x] = {250, 240, 200, 255};
+                g[size_t(y) * 32 + x - 1] = petal, g[size_t(y) * 32 + x + 1] = petal;
+                g[size_t(y - 1) * 32 + x] = petal, g[size_t(y + 1) * 32 + x] = petal;
+            }
+            grass.push_back({std::to_string(v), {g}});
+        }
+        ok &= writeDmi(out + "/grass.dmi", grass, 32, 32);
+    }
     // Cut masks for a dynamic cut (BYOND's alpha filter): 96x96, mask k opaque on the side away from the direction
     // k * 22.5 degrees (anticlockwise from east, y up), through the centre. The game shifts one so its edge runs through
     // the cut: the stump keeps the opaque side, the falling piece the other (the filter inverted).

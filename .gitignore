@@ -33,6 +33,19 @@ icons/blood_stains.dmi
 icons/tracer.png
 icons/sword.png
 icons/cutmask.dmi
+icons/grass.dmi
+icons/energy.png
+icons/holemask.dmi
+icons/field_lines.dmi
+icons/limitless.png
+icons/orb_core.png
+icons/orb_hole.dmi
+icons/sukuna_finger.png
+icons/slash.png
+icons/cleave_mark.png
+icons/flame_bow.dmi
+icons/flame_arrow.dmi
+icons/shock_ring.png
 
 # Third-party media, not redistributed: supply your own (see README, "Media")
 sounds/*.ogg

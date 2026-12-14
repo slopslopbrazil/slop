@@ -11,6 +11,8 @@
 
 namespace sim {
 
+std::vector<uint8_t> mazeTiles;  // the maze as MazeBuild made it, for FieldBuild to extend
+
 // Fills `wall` (w*h, row-major, 0-based) with the maze. Returns false if the map is too small for one cell.
 struct Rect {
     int x1, y1, x2, y2;  // 0-based tiles, inclusive
@@ -98,5 +100,34 @@ extern "C" BYOND_EXPORT CByondValue MazeBuild(u4c n, CByondValue v[]) {
             if (Byond_New(&v[0], &t, 1, &made)) placed++;  // new wall_type(turf) replaces the turf
         }
     solidMap.fromTiles(w, h, wall);
+    mazeTiles = wall;
+    return num(float(placed));
+}
+
+// call_ext(LIB, "byond:FieldBuild")(grass_type, wall_type, field_width, [y1, y2]...): after MazeBuild, an open field
+// field_width tiles wide east of the maze: grass inside, a wall round its outer edges, and the maze's east wall opened
+// at each [y1, y2] (1-based rows) to let players through. The solid map grows to cover it.
+extern "C" BYOND_EXPORT CByondValue FieldBuild(u4c n, CByondValue v[]) {
+    if (n < 3 || mazeTiles.empty()) return num(0);
+    const int mw = solidMap.w, h = solidMap.h, fw = int(numOf(v[2])), w = mw + fw;
+    std::vector<uint8_t> tiles(size_t(w) * h, 0);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < mw; x++) tiles[size_t(y) * w + x] = mazeTiles[size_t(y) * mw + x];
+    for (u4c i = 3; i + 1 < n; i += 2)
+        for (int y = int(numOf(v[i])) - 1; y <= int(numOf(v[i + 1])) - 1; y++)
+            if (y > 0 && y < h - 1) {
+                tiles[size_t(y) * w + mw - 1] = 0;
+                CByondValue t = turfAt(mw - 1, y), made = nullValue();
+                Byond_New(&v[0], &t, 1, &made);  // the opening is grass
+            }
+    int placed = 0;
+    for (int y = 0; y < h; y++)
+        for (int x = mw; x < w; x++) {
+            bool edge = y == 0 || y == h - 1 || x == w - 1;
+            tiles[size_t(y) * w + x] = edge;
+            CByondValue t = turfAt(x, y), made = nullValue();
+            if (Byond_New(edge ? &v[1] : &v[0], &t, 1, &made)) placed++;
+        }
+    solidMap.fromTiles(w, h, tiles);
     return num(float(placed));
 }

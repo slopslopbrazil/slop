@@ -55,6 +55,7 @@
 #include <random>
 
 #include "liquid.h"
+#include <chrono>
 
 namespace sim {
 
@@ -75,7 +76,7 @@ constexpr float kRest = 3;           // rest density (hongru: pressure - 3)
 constexpr float kStiff = 0.5f;       // k
 constexpr float kStiffNear = 0.5f;   // kNear
 constexpr float kDropRadius = 6;     // a droplet's own size: how close it may come to a wall or a player
-constexpr float kMaxSpeed = 8;       // px per tick; under a quarter tile, so nothing tunnels through a wall
+constexpr float kMaxSpeed = 14;      // px per tick; under half a tile, so nothing tunnels through a wall
 constexpr float kStickDist = 14;     // d_stick, px from the player's surface
 constexpr float kCoreRadius = 7;     // px: the solid part of a wading player
 constexpr float kWake = 20;          // px: how far from the player's centre water feels them move
@@ -110,8 +111,11 @@ struct KindInfo {
 KindInfo kinds[KindCount] = {
     {"water", {110, 185, 225}, 255, 255, 0.96f, 2000, true, 40, true, "#ff3b30"},
     {"blood", {128, 6, 10}, 175, 250, 0.90f, 1200, false, 30, false, "#ffe14a"},
+    {"red energy", {255, 40, 70}, 150, 255, 0.95f, 700, false, 0, false, "#ffffff"},
+    {"blue energy", {30, 140, 255}, 150, 255, 0.95f, 700, false, 0, false, "#ffffff"},
+    {"purple energy", {170, 50, 255}, 150, 255, 0.95f, 700, false, 0, false, "#ffffff"},
 };
-int colorVersion[KindCount] = {0, 0};  // bumped by setColor so every droplet rewrites its colour
+int colorVersion[KindCount] = {};  // bumped by setColor so every droplet rewrites its colour
 bool showCollisions = false, stickyOn = false;
 
 struct Particle {
@@ -124,6 +128,9 @@ struct Particle {
     int hit = 0;                     // ticks left flashing
     int shownShade = -1, shownVersion = -1;
     float boil = 0;                  // 0..1: how much fire has boiled it; at 1 it is vapour
+    int life = -1;                   // energy: ticks left (-1: lasts)
+    int lifeMax = 1;
+    bool held = false;               // a stasis field holds it still this tick
     bool awake = true;               // simulated and drawn this tick: a player can see it (or nearly)
     int simmer = 0;                  // ticks left simmering
     bool simmering = false;          // as last told to DM
@@ -139,7 +146,7 @@ std::vector<Particle> parts;
 std::vector<Reservoir> reservoirs;
 CByondValue dropTypes[KindCount];
 std::mt19937 rng(12345);
-int counts[KindCount] = {0, 0};
+int counts[KindCount] = {};
 // Object pools: a droplet boiled away or cleared keeps its object for the next droplet of its kind, so a refilling
 // room reuses objects instead of making new ones (a new water droplet's New() also builds its outline image); bubbles
 // come round a fixed ring of objects. Making and deleting objects is what costs DM time, not moving them.
@@ -172,6 +179,18 @@ struct Near {
 };
 std::vector<Near> nearby;
 
+std::vector<std::pair<int, int>> mixes;  // red-blue pairs touching this tick
+
+// Turns a droplet purple: a fresh, short life, and its colour rewritten.
+void mixPurple(Particle& p) {
+    if (p.kind != EnergyRed && p.kind != EnergyBlue) return;
+    counts[p.kind]--;
+    p.kind = EnergyPurple;
+    counts[EnergyPurple]++;
+    p.life = p.lifeMax = 40 + int(p.life > 0 ? std::min(p.life, 40) : 0);
+    p.shownShade = INT_MIN;
+}
+
 void relax(int i) {
     Particle& p = parts[i];
     float density = 0, nearDensity = 0;
@@ -192,6 +211,15 @@ void relax(int i) {
             }
         }
     p.density = density;
+    // Red and blue energy that touch mix into purple (both droplets), marked here and turned after the pass.
+    if (p.kind == EnergyRed || p.kind == EnergyBlue) {
+        Kind other = p.kind == EnergyRed ? EnergyBlue : EnergyRed;
+        for (const Near& n : nearby)
+            if (parts[n.j].kind == other && n.q > 1 - 6.f / kH) {
+                mixes.push_back({i, n.j});
+                break;
+            }
+    }
     const float pressure = kStiff * (density - kRest), nearPressure = kStiffNear * nearDensity;
     for (const Near& n : nearby) {
         float d = (pressure + nearPressure * n.q) * n.q / 2;
@@ -419,6 +447,14 @@ int shadeFor(float density) {
     return std::min(kShades - 1, int(t * kShades));
 }
 
+// Colour and alpha in one write, as #rrggbbaa: half the writes, and one appearance change, not two.
+void writeColorAlpha(Particle& p, int r, int g, int b, int a) {
+    char c[10];
+    std::snprintf(c, sizeof c, "#%02x%02x%02x%02x", r, g, b, std::clamp(a, 0, 255));
+    CByondValue v = str(c);
+    Byond_WriteVarByStrId(&p.obj, vars.color, &v);
+}
+
 void writeColor(Particle& p, const char* color, int alpha) {
     CByondValue c = str(color), a = num(float(alpha));
     Byond_WriteVarByStrId(&p.obj, vars.color, &c);
@@ -434,7 +470,7 @@ void show(Particle& p) {
         p.tx = tx, p.ty = ty;
     }
     // Water's icon is 32x32, blood's 16x16: either way centred on the droplet.
-    const float half = p.kind == Blood ? 8 : kTilePx / 2.0f;
+    const float half = p.kind == Water ? kTilePx / 2.0f : 8;
     int sx = int(std::lround(p.x - tx * kTilePx - half)), sy = int(std::lround(p.y - ty * kTilePx - half));
     if (sx != p.shownX) {
         CByondValue v = num(float(sx));
@@ -449,6 +485,8 @@ void show(Particle& p) {
     if (p.hit) p.hit--;
     const bool flash = showCollisions && p.hit > 0;
     int shade = flash ? -2 : p.kind == Water ? waterShade(p) : shadeFor(p.density);
+    if (isEnergy(p.kind))  // energy: 4 density steps by 4 life steps (few looks, few writes)
+        shade = (shade * 4 / kShades) * 4 + (p.life >= 0 ? std::min(3, p.life * 4 / std::max(1, p.lifeMax)) : 3);
     if (shade == p.shownShade && p.shownVersion == colorVersion[p.kind]) return;
     if (flash) {
         writeColor(p, kinds[p.kind].flash, 255);
@@ -457,6 +495,15 @@ void show(Particle& p) {
         int alpha;
         waterColor(kinds[p.kind].color, shade, c, alpha);
         writeColor(p, c, alpha);
+    } else if (isEnergy(p.kind)) {
+        // Energy: drawn over itself (not added), so where it crowds it builds up into the solid colour, a little
+        // brighter, and its loose edge stays separate glowing dots; it fades out over its life.
+        const Rgb& k = kinds[p.kind].color;
+        int density = shade / 4, life = shade % 4;
+        float t = density / 3.f;
+        auto ch = [&](int v) { return std::clamp(int(v + (255 - v) * 0.22f * t), 0, 255); };
+        float fade = (life + 1) / 4.f;  // fading over its life
+        writeColorAlpha(p, ch(k.r), ch(k.g), ch(k.b), int((150 + 105 * t) * fade));
     } else {
         char c[8];
         int alpha;
@@ -527,9 +574,10 @@ void fillReservoirs() {
 
 }  // namespace
 
-void init(const CByondValue& waterType, const CByondValue& bloodType, const CByondValue& bubble) {
+void init(const CByondValue& waterType, const CByondValue& bloodType, const CByondValue& bubble, const CByondValue& energyType) {
     dropTypes[Water] = waterType;
     dropTypes[Blood] = bloodType;
+    dropTypes[EnergyRed] = dropTypes[EnergyBlue] = dropTypes[EnergyPurple] = energyType;
     bubbleType = bubble;
     procPop = Byond_AddGetStrId("pop");
     procSimmer = Byond_AddGetStrId("simmer");
@@ -607,6 +655,25 @@ void toPool(Particle& p) {
     counts[p.kind]--;
 }
 
+bool spawnEnergy(Kind kind, float x, float y, float vx, float vy, int life) {
+    if (!isEnergy(kind) || !spawn(kind, x, y)) return false;
+    Particle& p = parts.back();
+    p.ox = x - vx, p.oy = y - vy, p.vx = vx, p.vy = vy;
+    p.life = p.lifeMax = std::max(1, life);
+    return true;
+}
+
+int erase(float x, float y, float r) {
+    int n = 0;
+    std::erase_if(parts, [&](Particle& p) {
+        if ((p.x - x) * (p.x - x) + (p.y - y) * (p.y - y) >= r * r) return false;
+        toPool(p), n++;
+        return true;
+    });
+    return n;
+}
+
+
 // Fire boils liquid: a droplet touched by burning fire (fire::heatAt, one flame at full heat = 1) fills its boil meter
 // over kBoilTime seconds at heat 1, faster with more flames (up to kBoilMaxHeat), giving off wisps as it goes; full,
 // it turns into a vapour puff (vapor.cpp) and is gone. Out of the fire the meter stays: it was heated, not cooled.
@@ -633,6 +700,7 @@ void boil() {
     std::uniform_real_distribution<float> unit(0, 1);
     int bubbles = 0;
     for (Particle& p : parts) {
+        if (isEnergy(p.kind)) continue;  // energy does not boil
         float h = std::min(fire::heatAt(p.x, p.y), kBoilMaxHeat);
         if (h <= 0) continue;
         p.boil += h / (kBoilTime * 60);
@@ -662,13 +730,29 @@ void boil() {
 
 
 void step(const std::vector<Collider>& players, std::vector<float>& drag) {
+    // Energy droplets live out their lives; the faded ones go back to the pool.
+    std::erase_if(parts, [](Particle& p) {
+        if (p.life < 0 || --p.life > 0) return false;
+        toPool(p);
+        return true;
+    });
     boil();
     std::vector<int> onPlayer(players.size() * KindCount, 0);
     drag.assign(players.size(), 0.f);
     // Only liquid a player can see (or nearly) moves; the rest holds where it is until someone comes near.
     for (Particle& p : parts) p.awake = watched(p.x, p.y, 64);
+    const bool fields = forces::any();
     for (Particle& p : parts) {
         if (!p.awake) continue;
+        p.held = false;
+        if (fields) {  // the powers' force fields: pulled, pushed, or held still
+            float ax, ay;
+            p.held = forces::sample(p.x, p.y, ax, ay);
+            if (p.held) p.vx = p.vy = 0;
+            else p.vx += ax, p.vy += ay;
+            float cx, cy;  // inside a moving orb's ball: carried along with it (not as velocity: no fling when it stops)
+            if (!p.held && forces::carry(p.x, p.y, cx, cy)) p.x += cx, p.y += cy, p.ox += cx, p.oy += cy;
+        }
         float keep = kinds[p.kind].floorDrag;
         p.vx *= keep, p.vy *= keep;
         float s = std::sqrt(p.vx * p.vx + p.vy * p.vy);
@@ -677,12 +761,15 @@ void step(const std::vector<Collider>& players, std::vector<float>& drag) {
         p.x += p.vx, p.y += p.vy;
     }
     rebuildGrid();
+    mixes.clear();
     for (int i = 0; i < int(parts.size()); i++)
         if (parts[i].awake) relax(i);
+    for (auto [a, b] : mixes) mixPurple(parts[a]), mixPurple(parts[b]);
     for (Particle& p : parts) {
         if (!p.awake) continue;
         collidePlayers(p, players, onPlayer);
         collideWalls(p);
+        if (p.held) p.x = p.ox, p.y = p.oy;  // held still by stasis
         p.vx = p.x - p.ox, p.vy = p.y - p.oy;
     }
     surfaceStep(players);
@@ -702,7 +789,7 @@ void clear() {
     (void)none;
     for (Particle& p : parts) toPool(p);  // off the map, kept for reuse
     parts.clear();
-    counts[Water] = counts[Blood] = 0;
+    for (int& c : counts) c = 0;
 }
 
 void clearKind(Kind kind) {

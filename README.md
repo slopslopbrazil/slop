@@ -58,10 +58,15 @@ silent or blank. To use your own:
 | Middle click | Shoot a bullet toward the mouse |
 | Shift + left click | Drill the first wall that way |
 | Shift + right click / drag | Pour water or blood droplets, or place a turf-water source (not while holding a sword) |
+| 1–5 | Limitless powers, aimed at the mouse (once picked up) |
+| Right drag (with Shrine) | Dismantle along the drawn line, at any distance |
+| 1, Shift+1, 2, Shift+2, 3 (hold) | Shrine: Dismantle, Dismantle Rush, Cleave, Cleave Rush, Divine Flame (hold up to 10 s) |
+| Q | Switch between Limitless and Shrine, for someone with both |
 
-Verbs (Commands tab): `Go-spawn`, `Go-blood-room`, `Go-water-room`, `Go-wave-pool`, `Switch-liquid`, `Set-color`,
+Verbs (Commands tab): `Go-spawn`, `Go-field`, `Go-blood-room`, `Go-water-room`, `Go-wave-pool`, `Switch-liquid`, `Set-color`,
 `Clear-water`, `Clear-blood`, `Toggle-collisions`, `Toggle-sticky`, `Extinguish`, `Simple-fire`, `Change-hair`,
-`Dance`, `NO`, `Respawn`, `Respawn-dummy`, `Gib-dummy`, `Add`.
+`Dance`, `NO`, `Respawn`, `Respawn-dummy`, `Gib-dummy`, `Suicide` (die and lose your power ups), `Add`. The powers have
+their own tabs, `Limitless` and `Sukuna`.
 
 ---
 
@@ -69,8 +74,10 @@ Verbs (Commands tab): `Go-spawn`, `Go-blood-room`, `Go-water-room`, `Go-wave-poo
 
 ### Map and movement
 
-- **Maze** (`maze.cpp`): a recursive-backtracker (DFS) maze over a 49×49 map with 3-tile cells, carved rooms for
+- **Maze** (`maze.cpp`): a recursive-backtracker (DFS) maze over a 49×49 area with 3-tile cells, carved rooms for
   spawn, the blood room, the water room and the wave pool, and an outer wall.
+- **Open field:** east of the maze, 32 tiles of grass (four generated variants) under blue moonlight, reached through
+  three openings, making the world 81×49. The Limitless orb, Sukuna's Finger and three dummies are there.
 - **Pixel movement** at 60 ticks a second. WASD is held through `client.script` key-down and key-up macros with
   instant verbs, and `glide_size` equals the step, so each step slides over exactly one tick.
 - **Drill** (`dig.cpp`): walls are 4×4 grids of 8 px blocks. The drill finds the first solid block along the line to
@@ -202,7 +209,10 @@ Verbs (Commands tab): `Go-spawn`, `Go-blood-room`, `Go-water-room`, `Go-wave-poo
   pixels past the line, and what hangs below, become the falling piece. Both faces open as arterial wounds.
   - Rendering uses 16 pre-made half-plane alpha masks: the stump keeps one side, and a copy of the limb on the piece
     keeps the other.
-  - Each limb takes at most 2 cuts.
+  - Each limb takes at most 6 cuts.
+- **Slices** (`BloodSlice`): a line clean through a whole body or a piece, at any angle. The side with less of the
+  body falls as one piece; every limb the line divides is masked on both sides, and blood sprays from all along both
+  cut faces and over anyone near. Through the head or the chest is death. Pieces can be sliced again.
 
 ### Players and combat
 
@@ -216,6 +226,47 @@ Verbs (Commands tab): `Go-spawn`, `Go-blood-room`, `Go-water-room`, `Go-wave-poo
 - **Death and respawn:** a dead body falls 90° to one side. `Respawn` makes you a new person at spawn, while the old
   body stays as a corpse with its wounds and blood. A gibbed player respawns at once and their pieces stay.
 - **Test dummy:** an NPC by spawn, with `Respawn-dummy` to bring a fresh one.
+
+### Force fields
+
+`forces.cpp`: circles on the floor that every simulation asks about the things it moves — liquid and energy
+droplets, flames, blood drops in flight and severed pieces. Attract (an inward pull with a swirl, so things spiral
+in), Repel, Stasis (motion stops inside) and Core (a spring that keeps an orb's energy a round ball, and carries it
+along as the orb moves).
+
+### Limitless
+
+Walk over the purple orb in the field: a `Limitless` tab, keys 1–5 at the mouse, and a guide on screen.
+
+- **Energy fluid:** red, blue and purple energy are liquid kinds, simulated like water and fading over their lives;
+  where they crowd they build up into solid colour. Red and blue droplets that touch mix into purple.
+- **1 Red:** charges at the hand, flies steering after the mouse, and bursts: a repel field, an energy shower,
+  sparks, fire, a hole in the walls, heavy damage and limbs torn off by how exposed each is.
+- **2 Blue:** flies to the mouse and holds as a vortex for 3 s, drifting after the cursor; it pulls in liquids,
+  flames, blood, pieces and players, eats walls, then implodes.
+- **3 Hollow Purple:** red and blue converge into a black-hole sphere (a black horizon, a photon ring, purple
+  accretion arms) that flies through everything, erasing walls, liquids, fire and exactly the part of any body it
+  overlaps. A Red orb that meets a Blue one fuses into Hollow Purple on the spot.
+- **4 Infinity:** a toggle on a meter; thin lines stream out of the body, and bullets, flames, drops and pieces stop
+  in the air near you. Nothing hurts, cuts or erases you while it is up.
+- **5 Purple Explosion:** thrown, it charges as a growing black hole fed by red and blue, then blasts a crater.
+
+### Shrine (Sukuna)
+
+Walk over Sukuna's Finger, south of the orb: a `Sukuna` tab and its own guide. Each move's name pops up over the
+caster; the cuts themselves are thin lines that are gone in a moment, leaving a faint scar, and their impact is what
+they cut.
+
+- **Dismantle:** right-drag a line anywhere on screen; on release it is cut at once, through walls (a slit), liquids,
+  fire, bodies and pieces. Key 1 cuts across the line of sight at the mouse.
+- **Dismantle Rush:** 14 cuts in about a second, fanned at the mouse.
+- **Cleave:** the nearest body in front is marked by a red net, then cut by four crossing slashes. **Cleave Rush:**
+  five of them.
+- **■ Open (Divine Flame):** fire gathers at the hand while a bow of fire is drawn (its string pulled into a V, the
+  arrow sliding back); the view widens. A tap shoots the normal arrow; held up to 10 s, the bow, the arrow, its trail
+  and the explosion grow with it. The explosion is a fireball, burning ground, shock rings and a crater; at full
+  charge it takes out about half the map (whole wall tiles inside the blast become floor at once, only the rim is
+  broken block by block).
 
 ### Character, dances and the NO screen
 
@@ -255,6 +306,7 @@ Start the server with `-params "selftest=<name>"`:
 | `fire` | A shooter fires at the dummy every 5 s (catching on bodies) |
 | `verbs` | The first player to join runs every verb, logged |
 | `light` | Fire lights before and after a respawn |
+| `powers` | An NPC casts each Limitless power at a fresh dummy (`fuse=1`: Blue then Red, fusing; `sukuna=1`: each Shrine move; `keys=1`: the joining player gets both, for driving the keys; `jet=1`: the flamethrower's cost) |
 
 ---
 
@@ -285,7 +337,8 @@ Observed during active play: about 67 MB RAM and about 86% of one core.
 | `src/fire.cpp`, `src/vapor.cpp` | Fire; steam |
 | `src/blood.cpp` | Wounds, body flow, drops, impacts, pools, footprints, bullets, cuts, dismemberment |
 | `src/light.cpp`, `src/fov.cpp` | Lighting; field of view |
-| `src/dig.cpp`, `src/maze.cpp`, `src/nophys.cpp` | Drill; maze; NO-screen logo physics |
+| `src/dig.cpp`, `src/maze.cpp`, `src/nophys.cpp` | Drill; maze and field; NO-screen logo physics |
+| `src/forces.cpp`, `src/powers.cpp` | Force fields; Limitless and Shrine |
 | `tools/icons.cpp` | Generates every procedural sprite (fire, steam, sparks, smoke, light, stains, masks…) |
 | `tools/build_body.py`, `tools/convert_dance.py` | Builds the limb and hair sprites; converts dance animations |
 

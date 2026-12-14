@@ -88,6 +88,33 @@ bool firstSolid(float x0, float y0, float x1, float y1, float range, float& hx, 
 int drill(float x, float y, float radius) {
     if (!ready) return 0;
     int broke = 0;
+    // A big hole: wall tiles wholly inside it become floor at once (no blocks made and broken), and only the tiles
+    // on its rim are broken block by block (below), so its edge is ragged. The open sides of what is left round the
+    // cleared tiles are shown after.
+    std::vector<std::pair<int, int>> cleared;
+    if (radius > 2 * kTilePx) {
+        int t0x = int(std::floor((x - radius) / kTilePx)), t1x = int(std::floor((x + radius) / kTilePx));
+        int t0y = int(std::floor((y - radius) / kTilePx)), t1y = int(std::floor((y + radius) / kTilePx));
+        for (int ty = std::max(1, t0y); ty <= std::min(solidMap.h - 2, t1y); ty++)
+            for (int tx = std::max(1, t0x); tx <= std::min(solidMap.w - 2, t1x); tx++) {
+                size_t t = size_t(ty) * solidMap.w + tx;
+                if (opened[t] || !solidMap.blocks[t]) continue;
+                bool inside = true;
+                for (int k = 0; k < 4 && inside; k++) {
+                    float ex = (tx + (k & 1)) * kTilePx - x, ey = (ty + (k >> 1)) * kTilePx - y;
+                    inside = ex * ex + ey * ey <= radius * radius;
+                }
+                if (!inside) continue;
+                opened[t] = 1;
+                CByondValue turf = turfAt(tx, ty), made = nullValue();
+                Byond_New(&floorType, &turf, 1, &made);
+                for (int j = 0; j < kCellsPerTile; j++)
+                    for (int i = 0; i < kCellsPerTile; i++) solidMap.cells[cellIndex(tx * kCellsPerTile + i, ty * kCellsPerTile + j)] = 0;
+                broke += solidMap.blocks[t];
+                solidMap.blocks[t] = 0;
+                cleared.push_back({tx, ty});
+            }
+    }
     int c0x = int(std::floor((x - radius) / kCellPx)), c1x = int(std::floor((x + radius) / kCellPx));
     int c0y = int(std::floor((y - radius) / kCellPx)), c1y = int(std::floor((y + radius) / kCellPx));
     CByondValue none = nullValue();
@@ -118,6 +145,16 @@ int drill(float x, float y, float radius) {
             }
             broke++;
         }
+    for (auto [tx, ty] : cleared)  // what borders a cleared tile shows its open side
+        for (int j = -1; j <= kCellsPerTile; j++)
+            for (int i = -1; i <= kCellsPerTile; i++) {
+                if (i >= 0 && j >= 0 && i < kCellsPerTile && j < kCellsPerTile) continue;
+                int nx = tx * kCellsPerTile + i, ny = ty * kCellsPerTile + j, ntx = nx / kCellsPerTile, nty = ny / kCellsPerTile;
+                if (nx < 0 || ny < 0 || !solidMap.cell(nx, ny)) continue;
+                if (ntx > 0 && nty > 0 && ntx < solidMap.w - 1 && nty < solidMap.h - 1 && !opened[size_t(nty) * solidMap.w + ntx])
+                    openTile(ntx, nty);
+                showEdges(nx, ny);
+            }
     if (broke) {
         fov::mapChanged();
         light::mapChanged(x, y);

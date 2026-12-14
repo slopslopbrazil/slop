@@ -14,6 +14,7 @@ struct Collider {
     float x = 0, y = 0;    // centre, world pixels (0,0 = bottom-left corner of tile 1,1)
     float vx = 0, vy = 0;  // pixels per tick this step
     u4c id = 0;            // the mob's reference id, stable while it exists
+    float view = 7;        // tiles the player sees each side of their own (client.view: Divine Flame widens it)
 };
 constexpr float kPlayerRadiusPx = 12;  // the placeholder sprite's circle
 
@@ -26,9 +27,12 @@ bool parseColor(const char* text, Rgb& out);
 // Particle liquids: many /obj droplets, moved by double density relaxation. Two kinds share one simulation, so they
 // push on each other and mix.
 namespace particles {
-enum Kind : uint8_t { Water = 0, Blood = 1, KindCount };
+// Water and blood are liquids; the energy kinds are the Limitless powers' glowing fluid (red, blue, purple): bright,
+// additive, short-lived (each droplet fades out after its life), never boiled.
+enum Kind : uint8_t { Water = 0, Blood = 1, EnergyRed = 2, EnergyBlue = 3, EnergyPurple = 4, KindCount };
+inline bool isEnergy(int k) { return k >= EnergyRed; }
 // The /obj type of each kind's droplets, and of bubbles.
-void init(const CByondValue& waterType, const CByondValue& bloodType, const CByondValue& bubbleType);
+void init(const CByondValue& waterType, const CByondValue& bloodType, const CByondValue& bubbleType, const CByondValue& energyType);
 void bubbleAt(float x, float y, Rgb color);  // a bubble rises and pops at world px (x, y), from a reused ring of objects
 int pour(Kind kind, float x, float y, int count);  // returns how many were added (the cap may refuse some)
 // A rectangle of tiles (0-based, inclusive) kept full of `kind`: each tick it is topped up to perTile droplets a tile.
@@ -43,7 +47,27 @@ void setColor(Kind kind, Rgb color);
 void setShowCollisions(bool on);  // droplets flash for a moment when they hit a wall or a player
 void setSticky(bool on);          // water clings to players (Clavet's stickiness) and slows them down
 int bloodNear(float x, float y, float r);  // blood droplets within r px of world pixel (x, y), as of the last step
+// An energy droplet at world px (x, y) moving (vx, vy) px a tick, living `life` ticks. False if it could not be made.
+bool spawnEnergy(Kind kind, float x, float y, float vx, float vy, int life);
+// Removes every droplet (any kind) within r px of (x, y): what the erasing sphere passes through. Returns how many.
+int erase(float x, float y, float r);
 }  // namespace particles
+
+// Force fields (forces.cpp): attract (a vortex), repel and stasis circles that every particle simulation obeys.
+namespace forces {
+enum Type : uint8_t { Attract, Repel, Stasis, Core };
+// A field at world px (x, y): radius px, strength px a tick^2 at its middle, for ttl ticks (-1: until removed).
+int add(Type type, float x, float y, float radius, float strength, int ttl, u4c owner);
+void move(int id, float x, float y);
+void set(int id, float radius, float strength);
+void remove(int id);
+bool any();
+// The fields' pull at (x, y), px a tick^2, into (ax, ay); true if a stasis field holds that point still.
+bool sample(float x, float y, float& ax, float& ay);
+// A Core field (an orb's ball) moving carries what is inside its core along: the px it moved this tick, into (dx, dy).
+bool carry(float x, float y, float& dx, float& dy);
+void step();  // counts down the fields' lives
+}  // namespace forces
 
 // Turf water: a depth per tile, moved by the virtual-pipes shallow-water model.
 namespace pipes {
@@ -89,7 +113,10 @@ namespace fire {
 void init(const CByondValue& flameType, const CByondValue& lightType);
 // Fires this tick's particles from world pixel (cx, cy), the player's centre, toward direction (dx, dy).
 void emit(float cx, float cy, float dx, float dy, u4c owner);  // owner: uidOf the mob firing (its own fire spares it)
-void ignite(float x, float y);  // a flame burning on the floor at world px (x, y)
+void ignite(float x, float y, u4c owner = 0);  // a flame burning on the floor at world px (x, y); its owner is spared
+void burst(float x, float y, int n, float speed, u4c owner);  // n flames flung out all round from (x, y)
+void fling(float x, float y, float vx, float vy, u4c owner);  // one flame, flying at (vx, vy) px a tick
+int eraseAt(float x, float y, float r);  // puts out the flames within r px of (x, y)
 void setCap(int cap);           // most flames at once (900)
 // Blows air this tick from world pixel (cx, cy) toward direction (dx, dy): fire in the cone drifts, leans and dims.
 void blow(float cx, float cy, float dx, float dy);
@@ -147,8 +174,24 @@ bool destroy(const CByondValue& mob, const std::vector<std::string>& parts);
 std::string cutLimb(const CByondValue& mob, float x0, float y0, float x1, float y1, const CByondValue& pieceObj,
                     float& hx, float& hy, float& angle);
 // burst: n parcels of blood sprayed all round from the torso.
-void burst(const CByondValue& mob, int n);  // the mob's transform a..f; dead: no heartbeat
+void burst(const CByondValue& mob, int n);
+// The bodies (living, dead and severed pieces) whose middle is within r px of world px (x, y).
+struct Near {
+    CByondValue mob;
+    float dist, cx, cy;  // distance to the middle, and the middle (world px)
+    bool piece, dead;
+    u4c id;
+};
+std::vector<Near> bodiesNear(float x, float y, float r);
+// The erasing sphere: removes every body pixel within r px of world px (x, y) from each body there (except `exclude`),
+// opening its edges as wounds, and tells each body (DM: erased) where to mask, what is left hanging (to drop off) and
+// how much of its head and chest is left.
+void eraseDisc(float x, float y, float r, u4c exclude);  // the mob's transform a..f; dead: no heartbeat
 float volume(const CByondValue& mob);  // ml of blood left in the body
+void setShield(const CByondValue& mob, bool on);
+// A clean slice through a body or piece along a line, world px (see blood.cpp).
+bool slice(const CByondValue& mob, float x0, float y0, float x1, float y1, const CByondValue& pieceObj, float force,
+           bool pierce, float& hx, float& hy, float& angle, std::vector<std::string>& split, std::vector<std::string>& whole);  // Infinity: no cuts, blows, bullet wounds or erasing reach it
 // Removes all blood: drops, stains, pools and what is on bodies (wounds, bruises and burns stay; wounds keep bleeding).
 void clearAll();
 // Fire on bodies (fire.cpp): the burnable body (not a player) whose sprite has a pixel at world px (x, y), if any;
@@ -159,6 +202,18 @@ void scorch(u4c body, int cell, float amount);
 void step();
 std::string stats();
 }  // namespace blood
+
+// The Limitless powers (powers.cpp): orbs built from the other systems (force fields, energy fluid, fire, the drill,
+// blood). Kinds: 1 Red, 2 Blue, 3 Hollow Purple, 5 Purple Explosion; Infinity is a stasis field on the caster.
+namespace powers {
+void init(const CByondValue& lightType, const CByondValue& coreType);
+// aim: world px, 1-based; from (fromX, fromY) if given (Dismantle: the line the caster drew, from there to the aim)
+bool cast(const CByondValue& caster, int kind, float aimX, float aimY, float fromX = -1, float fromY = -1);
+void infinityOn(const CByondValue& caster, bool on);
+void release(const CByondValue& caster);  // Divine Flame's key let go: it looses once drawn
+void step(const std::vector<Collider>& players, const std::vector<CByondValue>& mobs);
+int count();
+}  // namespace powers
 
 // Lighting (light.cpp): lamps whose light walls block, drawn as a smooth per-corner light map that is multiplied
 // onto the scene. Written to BYOND only where it changes.

@@ -475,7 +475,7 @@ void makeRoom() {
 
 // A flame already burning on the floor at world px (x, y): no flight, it starts settled, at a random point of its life
 // (so a field lit at once does not all go out at once).
-void ignite(float x, float y) {
+void ignite(float x, float y, u4c owner) {
     if (ByondValue_IsNull(&flameType) || solidAt(x, y)) return;
     makeRoom();
     int tx = int(std::floor(x / kTilePx)), ty = int(std::floor(y / kTilePx));
@@ -486,11 +486,59 @@ void ignite(float x, float y) {
     p.variant = int(rng() % 3);
     p.age = int(kFps) + int(rng() % int(7 * kFps));
     p.jet = false, p.settled = true;
+    p.owner = owner;
     p.obj = obj;
     parts.push_back(p);
 }
 
 void setCap(int cap) { kCap = std::max(1, cap); }
+
+// A burst of flames from world px (x, y): n flames flung out all round at speed..2*speed px a tick, owned by owner.
+void burst(float x, float y, int n, float speed, u4c owner) {
+    if (ByondValue_IsNull(&flameType)) return;
+    for (int k = 0; k < n; k++) {
+        makeRoom();
+        float a = unit(rng) * 6.2832f, s = speed * (1 + unit(rng));
+        int tx = int(std::floor(x / kTilePx)), ty = int(std::floor(y / kTilePx));
+        CByondValue t = turfAt(tx, ty), obj = nullValue();
+        if (!Byond_New(&flameType, &t, 1, &obj)) return;
+        ByondValue_IncRef(&obj);
+        Particle p{x, y, x, y, std::cos(a) * s, std::sin(a) * s, kKeepMin + unit(rng) * (kKeepMax - kKeepMin)};
+        p.variant = int(rng() % 3);
+        p.owner = owner;
+        p.obj = obj;
+        CByondValue deg = num(a * 57.29578f), ret;
+        countedCall(&p.obj, procAim, &deg, 1, &ret);
+        parts.push_back(p);
+    }
+}
+
+// Puts out the flames within r px of world px (x, y): what the erasing sphere passes through.
+int eraseAt(float x, float y, float r) {
+    int n = 0;
+    std::erase_if(parts, [&](Particle& p) {
+        if ((p.x - x) * (p.x - x) + (p.y - y) * (p.y - y) >= r * r) return false;
+        remove(p), n++;
+        return true;
+    });
+    return n;
+}
+
+// One flame at world px (x, y) flying at (vx, vy) px a tick: what gathers into Divine Flame's bow.
+void fling(float x, float y, float vx, float vy, u4c owner) {
+    if (ByondValue_IsNull(&flameType) || solidAt(x, y)) return;
+    makeRoom();
+    CByondValue t = turfAt(int(std::floor(x / kTilePx)), int(std::floor(y / kTilePx))), obj = nullValue();
+    if (!Byond_New(&flameType, &t, 1, &obj)) return;
+    ByondValue_IncRef(&obj);
+    Particle p{x, y, x, y, vx, vy, kKeepMin + unit(rng) * (kKeepMax - kKeepMin)};
+    p.owner = owner;
+    p.variant = int(rng() % 3);
+    p.obj = obj;
+    CByondValue deg = num(std::atan2(vy, vx) * 57.29578f), ret;
+    countedCall(&p.obj, procAim, &deg, 1, &ret);
+    parts.push_back(p);
+}
 
 void emit(float cx, float cy, float dx, float dy, u4c owner) {
     float len = std::sqrt(dx * dx + dy * dy);
@@ -669,7 +717,16 @@ void step(const std::vector<Collider>& players, const std::vector<CByondValue>& 
     }
     // A flame that has landed and stopped settles: it skips motion and relaxation from then on (most of a fire's
     // life), until the wind moves it.
+    const bool fields = forces::any();
     for (Particle& p : parts) {
+        if (fields && !p.stuckTo) {  // the powers' force fields: a pull or push wakes a settled flame; stasis holds it
+            float ax, ay;
+            if (forces::sample(p.x, p.y, ax, ay)) {
+                p.vx = p.vy = 0, p.ox = p.x, p.oy = p.y;
+                continue;
+            }
+            if (ax * ax + ay * ay > 1e-4f) p.settled = false, p.vx += ax, p.vy += ay;
+        }
         if (!p.settled && !p.jet && !p.stuckTo && p.age > int(1.5f * kFps) && p.vx * p.vx + p.vy * p.vy < 0.0625f)
             p.settled = true;
         if (p.settled) continue;

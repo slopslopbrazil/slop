@@ -2,7 +2,9 @@
 // water around. Everything physical runs in C++ (src/) through byondapi; DM only forwards input and ticks it.
 // Build: make; host: make run; join from Fugue's "local server" entry (127.0.0.1:6000).
 #define LIB "./libsim.so"
-#define MAP_SIZE 49              // 16 maze cells of 3 tiles, plus the outer wall
+#define MAP_SIZE 49              // the maze: 16 cells of 3 tiles, plus the outer wall
+#define FIELD_W 32               // the open grass field east of the maze
+#define WORLD_W (MAP_SIZE + FIELD_W)
 #define CENTER (round(MAP_SIZE / 2) + 1)
 #define ROOM_RADIUS 4            // the open room round the centre is 9x9
 // Rooms kept full of liquid (1-based tiles, inclusive): blood on the left edge, water on the right, both 5x7.
@@ -59,7 +61,7 @@ world
 	icon_size = 32
 	fps = WORLD_FPS
 	view = 7                     // 15x15 tiles, as SS13
-	maxx = MAP_SIZE
+	maxx = WORLD_W
 	maxy = MAP_SIZE
 	maxz = 1
 	movement_mode = PIXEL_MOVEMENT_MODE  // players move by pixels, not tiles
@@ -69,16 +71,23 @@ world
 world/New()
 	..()
 	var/walls = call_ext(LIB, "byond:MazeBuild")(/turf/wall, MAP_SIZE, MAP_SIZE, rand(1, 16777215), ROOM_RADIUS, BLOOD_ROOM, WATER_ROOM, POOL_ROOM)
-	call_ext(LIB, "byond:LiquidInit")(/obj/droplet/water, /obj/droplet/blood, /obj/water, /obj/bubble)
+	// The open field east of the maze, through three openings in its east wall (clear of the water room).
+	call_ext(LIB, "byond:FieldBuild")(/turf/grass, /turf/wall, FIELD_W, CENTER - 13, CENTER - 11, CENTER + 11, CENTER + 13, 4, 6)
+	call_ext(LIB, "byond:LiquidInit")(/obj/droplet/water, /obj/droplet/blood, /obj/water, /obj/bubble, /obj/droplet/energy)
 	call_ext(LIB, "byond:DigInit")(/turf/floor, /obj/wall_block)
 	call_ext(LIB, "byond:FireInit")(/obj/fire, /obj/fire_light, /obj/vapor)
 	call_ext(LIB, "byond:LightInit")(/obj/lighting_tile, LIGHT_AMBIENT)
+	call_ext(LIB, "byond:PowersInit")(/obj/power_light, /obj/power_core)
 	var/list/parts = list()
 	for(var/name in body_parts)
 		parts += name
 	call_ext(LIB, "byond:BloodInit")(/obj/blood_pool, /obj/blood_stain, /obj/blood_drop, /obj/bullet, blood_owner_map(parts), parts)
 	spawn_dummy()
-	if(world.params["selftest"] == "perf")
+	spawn_field_dummies()
+	warm_up_types()
+	if(world.params["selftest"] == "powers")
+		spawn(10) powers_selftest()
+	else if(world.params["selftest"] == "perf")
 		spawn(10) perf_selftest()
 	else if(world.params["selftest"] == "fire")
 		spawn(10) fire_selftest()
@@ -89,6 +98,8 @@ world/New()
 		blood_loss_tick()
 	place_lamps()
 	place_swords()
+	new /obj/item/limitless(locate(MAP_SIZE + round(FIELD_W / 2), CENTER, 1))
+	new /obj/item/sukuna_finger(locate(MAP_SIZE + round(FIELD_W / 2), CENTER - 8, 1))
 	call_ext(LIB, "byond:AddReservoir")("blood", BLOOD_ROOM, ROOM_DROPLETS_PER_TILE)
 	call_ext(LIB, "byond:AddReservoir")("water", WATER_ROOM, ROOM_DROPLETS_PER_TILE)
 	var/turf/pool_corner = locate(POOL_X1, POOL_Y1, 1)
@@ -97,6 +108,10 @@ world/New()
 	surface.start_filters()
 	call_ext(LIB, "byond:WavePoolInit")(surface, POOL_ROOM)
 	world.log << "maze: [walls] walls"
+	var/grass = 0
+	for(var/turf/grass/G in world)
+		grass++
+	world.log << "field: [grass] grass tiles, world [world.maxx]x[world.maxy]"
 	load_dances()
 	no_configure()
 	spawn() liquid_loop()
@@ -121,6 +136,10 @@ proc/liquid_loop()
 			if(P.client?.blowing)
 				call_ext(LIB, "byond:FireBlow")(P, P.client.aim_x, P.client.aim_y)
 				P.aim_blower(P.angle_to(P.client.aim_x, P.client.aim_y))
+		for(var/mob/player/K in blood_bodies)
+			K.knockback_tick()
+		for(var/mob/player/I in players)
+			I.infinity_tick()
 		fps_native_us += call_ext(LIB, "byond:LiquidStep")(players)
 		call_ext(LIB, "byond:NoStep")(world.time)
 		fps_ticks++
@@ -134,6 +153,15 @@ proc/liquid_loop()
 
 turf/floor
 	icon = 'icons/floor.png'
+
+// The open field's ground: four grass variants, chosen per tile.
+turf/grass
+	icon = 'icons/grass.dmi'
+	icon_state = "0"
+
+turf/grass/New()
+	..()
+	icon_state = "[rand(0, 3)]"
 
 // Not opaque: line of sight is ours (fov.cpp), not BYOND's, so it can see through the holes the drill makes.
 turf/wall
@@ -555,6 +583,39 @@ mob/player/proc/fov_image(x, y)
 mob/player/Login()
 	loc = world.params["scene"] == "boil" ? locate(MAP_SIZE - 3, CENTER, 1) : locate(CENTER, CENTER, 1)
 	..()
+	if(world.params["selftest"] == "powers")  // watch the powers test from nearby
+		loc = locate(MAP_SIZE + 9, CENTER + 2, 1)
+		if(world.params["keys"])  // the key test: this player gets Shrine, and the keys are pressed from outside
+			spawn(40)
+				grant_sukuna()
+				if(world.params["suicide"])
+					sleep(10)
+					suicide()
+					world.log << "suicide: dead [dead], limitless [has_limitless], shrine [has_sukuna], huds [length(client.screen)]"
+					sleep(5)
+					respawn()
+					sleep(5)
+					var/mob/player/N = global.players[length(global.players)]
+					world.log << "respawned: [N] dead [N.dead], limitless [N.has_limitless], shrine [N.has_sukuna]"
+			spawn(50)
+				while(src)
+					world.log << "keys: t=[world.time] walls [wall_count()] cpu [world.cpu] | [call_ext(LIB, "byond:Profile")()]"
+					sleep(10)
+		spawn(30)
+			grant_limitless()
+			infinity_meter = 100
+			set_infinity(TRUE)
+			if(world.params["steer"])  // casts Red east, then the "mouse" moves north: it should curve up
+				var/pixloc/c = bound_pixloc(src, 0)
+				infinity_meter = 100
+				set_infinity(FALSE)
+				client.aim_x = c.x + 200
+				client.aim_y = c.y
+				use_power(1)
+				sleep(8)
+				client.aim_x = c.x + 120
+				client.aim_y = c.y + 220
+				world.log << "steer: mouse moved"
 	if(world.params["selftest"] == "light" && !verbs_tested)
 		verbs_tested = TRUE
 		spawn(30) light_selftest(src)
@@ -594,6 +655,7 @@ mob/player/Login()
 	src << "Blood slows you down. Toggle-sticky makes water droplets cling to you and slow you too; blood never clings."
 	src << "Toggle-collisions makes droplets flash on a hit. Set-color recolours a liquid."
 	src << "The room below this one is a wave pool: walk through it to make waves."
+	src << "Go-field takes you to the open field, by the Limitless orb and three dummies."
 	src << "Go-spawn, Go-blood-room, Go-water-room and Go-wave-pool teleport you to each room."
 	src << "Dance plays a random dance with music; press it again or walk to stop. NO shows the NO. screen; press it again to close it."
 
@@ -676,6 +738,24 @@ client
 		return "key-down D"
 	D+UP
 		return "key-up D"
+	SHIFT+1
+		return "power 11"
+	SHIFT+2
+		return "power 12"
+	Q
+		return "switch-technique"
+	3+UP
+		return "power-up 3"
+	1
+		return "power 1"
+	2
+		return "power 2"
+	3
+		return "power 3"
+	4
+		return "power 4"
+	5
+		return "power 5"
 "}
 	var/list/held = list()      // WASD keys held now
 	var/water_mode = "water"     // "water" or "blood" droplets, or "turf" water
@@ -786,6 +866,10 @@ mob/player/verb/go_blood()
 mob/player/verb/go_water()
 	set name = "Go-water-room"
 	go_to(MAP_SIZE - 3, CENTER, "water room")
+
+mob/player/verb/go_field()
+	set name = "Go-field"
+	go_to(MAP_SIZE + round(FIELD_W / 2) - 2, CENTER, "open field (the Limitless orb is just east)")
 
 mob/player/verb/go_pool()
 	set name = "Go-wave-pool"
@@ -1295,6 +1379,8 @@ client/MouseDown(object, location, control, params)
 		return ..()                       // shift+left drills, on Click
 	else if(p["left"] && p["ctrl"] && try_blunt(object, p))
 		return ..()
+	else if(p["right"] && !p["shift"] && !holds_sword() && istype(me) && me.has_sukuna && (me.technique == "sukuna" || !me.has_limitless) && start_slash(object, p, "dismantle"))
+		return ..()                       // Shrine: a right-drag draws Dismantle's line
 	else if(p["right"] && !p["shift"] && start_slash(object, p))  // the right button cuts: with a sword, a slash
 		return ..()
 	else if(p["right"] && !p["shift"] && try_cut(object, p))
@@ -1340,7 +1426,7 @@ client/proc/screen_to_world(list/p)
 		return null
 	var/x = (text2num(sx[length(sx) - 1]) - 1) * 32 + text2num(sx[length(sx)])
 	var/y = (text2num(sy[length(sy) - 1]) - 1) * 32 + text2num(sy[length(sy)])
-	var/middle = world.view * 32 + 16  // the middle pixel of the 15x15 view
+	var/middle = (isnum(view) ? view : world.view) * 32 + 16  // the middle pixel of the view
 	return list(c.x + x - middle, c.y + y - middle)
 
 // Points the flamethrower and the blower at the mouse.
@@ -1592,6 +1678,10 @@ proc/place_lamps()
 	lamp(MAP_SIZE - 3, CENTER, "#50a8ff", 6, 1)
 	lamp(CENTER - 6, POOL_Y1 + 4, "#70e8ff", 6, 0.9)
 	lamp(CENTER + 6, POOL_Y1 + 4, "#70e8ff", 6, 0.9)
+	// Moonlight over the open field: big, soft, cool lamps on a grid (no stand: they light, nothing to see).
+	for(var/fx = MAP_SIZE + 5; fx < WORLD_W; fx += 10)
+		for(var/fy = 6; fy < MAP_SIZE; fy += 10)
+			call_ext(LIB, "byond:AddLight")(fx, fy, 11, "#a8c0ff", 0.55)
 	var/list/tints = list("#ffd9a0", "#ffd9a0", "#ffe9c8", "#ffb060", "#c8e0ff", "#a0ffb0", "#d0a0ff")
 	for(var/gx = 5; gx < MAP_SIZE; gx += 8)
 		for(var/gy = 5; gy < MAP_SIZE; gy += 8)
@@ -1778,7 +1868,7 @@ mob/player/proc/burned(damage)
 	hurt(damage)
 
 mob/player/proc/hurt(damage)
-	if(dead)
+	if(dead || infinity_on)  // Infinity: nothing reaches them
 		return
 	health = max(0, health - damage)
 	show_health()
@@ -1852,6 +1942,20 @@ proc/spawn_dummy()
 	dummy = new(locate(CENTER + 2, CENTER, 1))
 	add_blood_body(dummy)
 
+// Three more dummies stand in the open field, to try the powers on; Respawn-dummy brings them back fresh too.
+var/list/field_dummies = list()
+
+proc/spawn_field_dummies()
+	for(var/mob/player/npc/D in field_dummies)
+		remove_blood_body(D)
+		D.loc = null
+	field_dummies = list()
+	for(var/dy in list(-4, 0, 4))
+		var/mob/player/npc/D = new(locate(MAP_SIZE + round(FIELD_W / 2) + 6, CENTER + dy, 1))
+		D.name = "field dummy"
+		add_blood_body(D)
+		field_dummies += D
+
 mob/player/verb/clear_blood()
 	set name = "Clear-blood"
 	call_ext(LIB, "byond:BloodClear")()
@@ -1860,6 +1964,7 @@ mob/player/verb/clear_blood()
 mob/player/verb/respawn_dummy()
 	set name = "Respawn-dummy"
 	spawn_dummy()
+	spawn_field_dummies()
 	src << "A fresh test dummy stands by the spawn."
 
 // Ctrl+left-click on the dummy from close by: a blunt blow where the mouse is. blood.cpp bruises (and sometimes
@@ -2138,9 +2243,19 @@ proc/skin_parts(group)
 mob/player/proc/dismember(group, force = 0)
 	if(!limbs || !limbs[limb_groups[group][1]])
 		return FALSE
+	return sever_parts(limb_groups[group], force, replacetext(group, "_", " "), group in vital_groups)
+
+// Cuts off these parts (limb names) as one piece: what dismember and the erasing sphere share.
+mob/player/proc/sever_parts(list/parts, force, label, vital)
+	var/list/skin = list()
+	for(var/p in parts)
+		if(!(p in list("hair", "glasses")))
+			skin += p
+	if("head" in parts)
+		parts = parts | list("hair", "glasses")
 	var/obj/gib_piece/G = new(loc)
-	G.name = "[name]'s [replacetext(group, "_", " ")]"
-	for(var/part in limb_groups[group])
+	G.name = "[name]'s [label]"
+	for(var/part in parts)
 		var/obj/limb/L = limbs[part]
 		if(!L)
 			continue
@@ -2148,10 +2263,10 @@ mob/player/proc/dismember(group, force = 0)
 		G.vis_contents += L
 		G.limbs[part] = L
 		limbs -= part
-	if(!call_ext(LIB, "byond:BloodSever")(src, skin_parts(group), G, force))
+	if(!call_ext(LIB, "byond:BloodSever")(src, skin, G, force))
 		G.loc = null
 		return FALSE
-	if(group in vital_groups)
+	if(vital)
 		hurt(health + 1)
 	else
 		hurt(30)
@@ -2366,10 +2481,15 @@ client/var/slash_started = 0
 client/var/last_slash = -100
 client/var/image/slash_line
 
-client/proc/start_slash(atom/object, list/p)
+client/var/slash_kind = "sword"   // "sword", or "dismantle" (Shrine: the line is cut from afar on release)
+
+client/proc/start_slash(atom/object, list/p, kind = "sword")
 	var/mob/player/me = mob
-	if(!istype(me) || !me.has_sword || p["ctrl"] || p["shift"] || world.time - last_slash < SLASH_COOLDOWN)
+	if(!istype(me) || p["ctrl"] || p["shift"])
 		return FALSE
+	if(kind == "sword" && (!me.has_sword || world.time - last_slash < SLASH_COOLDOWN))
+		return FALSE
+	slash_kind = kind
 	// A slash starts wherever the press is, on a body or not: what it cuts is the body its line crosses (finish_slash).
 	var/list/w = screen_to_world(p)
 	if(!w)
@@ -2384,13 +2504,14 @@ client/proc/start_slash(atom/object, list/p)
 	slash_line.plane = HUD_PLANE
 	slash_line.pixel_x = (w[1] - 1) % 32 - 16
 	slash_line.pixel_y = (w[2] - 1) % 32 - 16
-	slash_line.color = "#fff4d0"
+	slash_line.color = kind == "dismantle" ? "#ff5060" : "#fff4d0"
 	slash_line.alpha = 0
 	images += slash_line
 	return TRUE
 
 client/proc/drag_slash(list/p)
-	if(world.time - slash_started > SLASH_TIME)
+	var/dismantle = slash_kind == "dismantle"
+	if(world.time - slash_started > (dismantle ? SLASH_TIME * 2 : SLASH_TIME))
 		cancel_slash()
 		return
 	var/list/w = screen_to_world(p)
@@ -2398,10 +2519,11 @@ client/proc/drag_slash(list/p)
 		return
 	var/dx = w[1] - slash_x0, dy = w[2] - slash_y0
 	var/len = sqrt(dx * dx + dy * dy)
-	if(len > SLASH_MAX)  // capped: the line stops at SLASH_MAX the way the mouse went
-		dx *= SLASH_MAX / len
-		dy *= SLASH_MAX / len
-		len = SLASH_MAX
+	var/cap = dismantle ? 360 : SLASH_MAX
+	if(len > cap)  // capped: the line stops at the cap the way the mouse went
+		dx *= cap / len
+		dy *= cap / len
+		len = cap
 	slash_x1 = slash_x0 + dx
 	slash_y1 = slash_y0 + dy
 	if(len < 1)
@@ -2422,10 +2544,14 @@ client/proc/cancel_slash()
 client/proc/finish_slash()
 	var/x0 = slash_x0, y0 = slash_y0, x1 = slash_x1, y1 = slash_y1
 	cancel_slash()
-	last_slash = world.time
 	var/mob/player/me = mob
 	if(!istype(me))
 		return
+	if(slash_kind == "dismantle")  // Shrine: the drawn line is cut, wherever it is
+		if(sqrt((x1 - x0) ** 2 + (y1 - y0) ** 2) >= 10)
+			me.use_sukuna(1, x0, y0, x1, y1)
+		return
+	last_slash = world.time
 	// The wound: on the first body in reach the line crosses, where it first crosses it (a short drag is a stab at the
 	// press point). The line can start off a body and cross onto one.
 	var/len = sqrt((x1 - x0) ** 2 + (y1 - y0) ** 2)
@@ -2679,3 +2805,986 @@ obj/plane_master/water_over/New()
 // and whatever uses it goes without (no song, a blank background).
 proc/media(path)
 	return fexists(path) ? file(path) : null
+
+// --- Limitless ---
+// A purple orb lies in the middle of the field. Walking over it gives a player the Limitless powers: a Limitless tab
+// (its verbs) and keys 1-5. The powers are built in C++ (powers.cpp) out of the other systems: force fields that every
+// simulation obeys, glowing energy fluid, fire, the drill, and the blood system for bodies.
+//
+//   1 Red: charges at the hand, thrown; bursts into a blast (pushes everything away, sets fire, breaks walls, hits hard,
+//     blows limbs off).
+//   2 Blue: thrown; a vortex that pulls in everything round it for 3 s and eats walls, then implodes.
+//   3 Hollow Purple: red and blue fuse into a sphere that flies through everything, erasing what it touches, bodies
+//     included: exactly the part it passes through.
+//   4 Infinity: a stasis field round you (toggle; a meter): everything near stops, nothing reaches you.
+//   5 Purple Explosion: thrown; charges as a growing vortex, then craters the map.
+
+#define LIMITLESS_COOLDOWNS list(15, 40, 80, 0, 200)  // deciseconds, per power 1-5
+#define INFINITY_DRAIN 0.25      // meter lost a tick while on (100 lasts ~7 s)
+#define INFINITY_REFILL 0.07     // meter gained a tick while off (~24 s to fill)
+
+obj/item/limitless
+	name = "Limitless"
+	icon = 'icons/limitless.png'
+	layer = OBJ_LAYER
+	plane = FIRE_PLANE           // glows over the light map, and blooms
+
+obj/item/limitless/New()
+	..()
+	animate(src, transform = matrix(1.15, 0, 0, 0, 1.15, 0), time = 8, loop = -1, easing = SINE_EASING)
+	animate(transform = null, time = 8, easing = SINE_EASING)
+
+obj/item/limitless/Crossed(atom/movable/A)
+	var/mob/player/P = A
+	if(istype(P) && P.client && !P.dead && !P.has_limitless)
+		P.grant_limitless()
+
+mob/player/var/has_limitless = FALSE
+mob/player/var/list/power_ready = list(0, 0, 0, 0, 0)
+mob/player/var/infinity_on = FALSE
+mob/player/var/infinity_meter = 100
+mob/player/var/obj/field_lines/infinity_lines
+mob/player/var/obj/limitless_hud/limitless_hud
+
+mob/player/proc/grant_limitless()
+	has_limitless = TRUE
+	technique = "limitless"
+	sukuna_hud?.update(src)
+	verbs += list(/mob/player/proc/limitless_red, /mob/player/proc/limitless_blue, /mob/player/proc/limitless_purple,
+		/mob/player/proc/limitless_infinity, /mob/player/proc/limitless_explosion)
+	limitless_hud = new
+	client?.screen += limitless_hud
+	limitless_hud.update(src)
+	src << "<span style='color:#c070ff'><b>You have Limitless.</b> Keys 1-5 (or the Limitless tab), aimed at the mouse.</span>"
+
+// The powers as verbs, in their own tab; the keys call the same.
+mob/player/proc/limitless_red()
+	set name = "1-Red"
+	set category = "Limitless"
+	use_power(1)
+mob/player/proc/limitless_blue()
+	set name = "2-Blue"
+	set category = "Limitless"
+	use_power(2)
+mob/player/proc/limitless_purple()
+	set name = "3-Hollow-Purple"
+	set category = "Limitless"
+	use_power(3)
+mob/player/proc/limitless_infinity()
+	set name = "4-Infinity"
+	set category = "Limitless"
+	use_power(4)
+mob/player/proc/limitless_explosion()
+	set name = "5-Purple-Explosion"
+	set category = "Limitless"
+	use_power(5)
+
+client/verb/power(n as num)
+	set name = "power"
+	set hidden = TRUE
+	set instant = TRUE
+	var/mob/player/P = mob
+	if(istype(P))
+		P.use_power(n)
+
+client/verb/power_up(n as num)
+	set name = "power-up"
+	set hidden = TRUE
+	set instant = TRUE
+	var/mob/player/P = mob
+	if(istype(P) && n == 3 && P.charging_open)
+		call_ext(LIB, "byond:PowerRelease")(P)
+
+mob/player/proc/use_power(n)
+	if(has_sukuna && (technique == "sukuna" || !has_limitless))
+		use_sukuna(n)
+		return
+	if(!has_limitless || dead || n < 1 || n > 5)
+		return
+	if(n == 4)
+		set_infinity(!infinity_on)
+		return
+	if(world.time < power_ready[n])
+		return
+	power_ready[n] = world.time + LIMITLESS_COOLDOWNS[n]
+	var/ax = client ? client.aim_x : 0, ay = client ? client.aim_y : 0
+	if(!ax && !ay)  // no aim yet: straight ahead (east)
+		var/pixloc/c = bound_pixloc(src, 0)
+		ax = c.x + 96
+		ay = c.y
+	call_ext(LIB, "byond:PowerCast")(src, n, ax, ay)
+
+mob/player/proc/set_infinity(on)
+	if(on && infinity_meter < 5)
+		return
+	infinity_on = on
+	call_ext(LIB, "byond:PowerInfinity")(src, on)
+	if(on && !infinity_lines)
+		infinity_lines = new
+		infinity_lines.icon_state = "out"
+		vis_contents += infinity_lines
+	else if(!on && infinity_lines)
+		vis_contents -= infinity_lines
+		infinity_lines = null
+
+mob/player/proc/infinity_tick()
+	if(has_sukuna && world.time % 3 == 0)
+		sukuna_hud?.update(src)
+	if(!has_limitless)
+		return
+	if(infinity_on)
+		infinity_meter -= INFINITY_DRAIN
+		if(infinity_meter <= 0 || dead)
+			infinity_meter = max(0, infinity_meter)
+			set_infinity(FALSE)
+	else
+		infinity_meter = min(100, infinity_meter + INFINITY_REFILL)
+	if(world.time % 3 == 0)
+		limitless_hud?.update(src)
+
+// The aim follows the mouse even when no button is down, so the keys throw toward it.
+client/MouseMove(object, location, control, params)
+	aim_at(params2list(params))
+
+// --- Being hit by the powers ---
+mob/player/var/kvx = 0           // knockback velocity, px a tick, fading
+mob/player/var/kvy = 0
+
+mob/player/proc/knock(vx, vy)
+	kvx += vx
+	kvy += vy
+
+mob/player/proc/knockback_tick()
+	if(abs(kvx) < 0.5 && abs(kvy) < 0.5)
+		kvx = 0
+		kvy = 0
+		return
+	if(kvx)
+		step(src, kvx > 0 ? EAST : WEST, min(24, round(abs(kvx))))
+	if(kvy)
+		step(src, kvy > 0 ? NORTH : SOUTH, min(24, round(abs(kvy))))
+	kvx *= 0.86
+	kvy *= 0.86
+
+// Where each part sits on the 32x32 sprite (its middle), for working out which limbs a blast reaches.
+var/list/limb_centres = list("head" = list(16, 26), "chest" = list(16, 18), "groin" = list(16, 12),
+	"r_arm" = list(9, 17), "l_arm" = list(23, 17), "r_leg" = list(13, 6), "l_leg" = list(19, 6))
+
+// A blast (Red, an implosion, the Purple Explosion) at world px (x, y), reaching radius px, of power (1: Red). Damage
+// and knockback fall off with distance; each limb group facing it, close enough, can be blown off and fly.
+mob/player/proc/blast_hit(x, y, radius, power, mob/caster)
+	if(infinity_on)
+		return
+	var/pixloc/c = bound_pixloc(src, 0)
+	if(!c)
+		return
+	var/d = sqrt((c.x - x) ** 2 + (c.y - y) ** 2)
+	var/f = max(0, 1 - d / radius)
+	if(!f)
+		return
+	var/dx = d > 1 ? (c.x - x) / d : 1, dy = d > 1 ? (c.y - y) / d : 0
+	knock(dx * 16 * power * f, dy * 16 * power * f)
+	if(!dead)
+		for(var/mob/player/M in view(8, src))
+			M << "<span style='color:#ff6080'>[src] is caught in the blast[caster && caster != src ? " of [caster]'s power" : ""]!</span>"
+	// Limbs: the parts nearest the blast take the most; close and strong enough, a part comes off and flies.
+	var/ox = c.x - 16, oy = c.y - 16
+	for(var/group in limb_centres)
+		if(!limbs || !limbs[limb_groups[group][1]])
+			continue
+		var/list/at = limb_centres[group]
+		var/dg = sqrt((ox + at[1] - x) ** 2 + (oy + at[2] - y) ** 2)
+		var/exposure = power * (1 - dg / (radius * 0.55))
+		if(exposure > 0.3 && prob(min(90, exposure * 85)))
+			dismember(group, 1)
+	hurt(170 * power * f)
+
+// Blue's pull (and the Purple Explosion's): toward (x, y), with a little damage.
+mob/player/proc/pulled(x, y, strength)
+	if(infinity_on)
+		return
+	var/pixloc/c = bound_pixloc(src, 0)
+	if(!c)
+		return
+	var/d = max(1, sqrt((c.x - x) ** 2 + (c.y - y) ** 2))
+	knock((x - c.x) / d * 2.4 * strength, (y - c.y) / d * 2.4 * strength)
+	hurt(0.6 * strength)
+
+// The erasing sphere took a disc of this body: sprite px (sx, sy), radius r. Each part it touched is masked there (its
+// pixels are gone in blood.cpp); the parts left with nothing joining them to the torso fall off; losing most of the
+// head or the chest is death.
+mob/player/proc/erased(sx, sy, r, list/affected, list/detached, head_left, chest_left)
+	for(var/part in affected)
+		hole_mask(limbs?[part], sx, sy, r)
+	if(length(detached))
+		sever_parts(detached, 0.3, "remains", FALSE)
+	if(head_left < 0.5 || chest_left < 0.4)
+		hurt(health + 1)
+	else
+		hurt(35)
+
+obj/gib_piece/proc/erased(sx, sy, r, list/affected, list/detached, head_left, chest_left)
+	for(var/part in affected)
+		hole_mask(limbs?[part], sx, sy, r)
+
+// A hole in a limb (icons/holemask.dmi: opaque but for a disc), at sprite px (sx, sy), radius r; at most 12 a limb.
+proc/hole_mask(obj/limb/L, sx, sy, r)
+	if(!L || length(L.filters) >= 12)
+		return
+	var/rr = clamp(round(r / 2) * 2, 2, 40)
+	L.filters += filter(type = "alpha", icon = icon('icons/holemask.dmi', "[rr]"), x = sx - 16, y = sy - 16)
+
+// A power's blast shakes the screens of the players near it, harder the nearer and bigger.
+mob/player/proc/power_shake(x, y, scale)
+	for(var/mob/player/P in players)
+		var/pixloc/c = bound_pixloc(P, 0)
+		if(!c || !P.client)
+			continue
+		var/d = sqrt((c.x - x) ** 2 + (c.y - y) ** 2)
+		var/amp = 4 * scale * max(0, 1 - d / (400 * scale))
+		if(amp < 1)
+			continue
+		// A smooth shake: eased swings, side to side, dying down, rather than jumps to random spots.
+		var/client/C = P.client
+		var/a = rand() * 6.2832
+		animate(C, pixel_x = round(cos(a * 57.3) * amp), pixel_y = round(sin(a * 57.3) * amp), time = 0.4, easing = SINE_EASING)
+		for(var/i in 1 to 3)
+			amp *= 0.55
+			var/s = i % 2 ? -1 : 1
+			animate(pixel_x = round(s * cos(a * 57.3) * amp), pixel_y = round(s * sin(a * 57.3) * amp), time = 0.5, easing = SINE_EASING)
+		animate(pixel_x = 0, pixel_y = 0, time = 0.5, easing = SINE_EASING)
+
+// The powers' and fire's types, made once at start (and dropped), so their icons are loaded then and not on the
+// first hit, mid-fight.
+proc/warm_up_types()
+	var/turf/T = locate(1, 1, 1)
+	for(var/type in list(/obj/sk_fx, /obj/fire, /obj/droplet/energy, /obj/power_light, /obj/power_core, /obj/gib_piece, /obj/fire_light, /obj/fire_emitter/sparks, /obj/fire_emitter/smoke))
+		if(!ispath(type))
+			continue
+		var/atom/movable/A = new type(T)
+		A.loc = null
+
+// --- How the powers look ---
+// An energy droplet: a bright dot, tinted by particles.cpp (red, blue or purple), on the fire plane so it blooms. Drawn
+// over, not added: crowds of them build up into the solid colour of an orb's middle.
+obj/droplet/energy
+	icon = 'icons/energy.png'
+	plane = FIRE_PLANE           // blooms with the fire
+	layer = 6
+
+// An orb's light in the light map, and its hot core over everything: powers.cpp moves them with the orb and calls
+// setup (its kind) and size. Each draws a 160 px glow centred on the orb.
+obj/power_light
+	plane = LIGHTING_PLANE
+	layer = 3
+	mouse_opacity = 0
+	animate_movement = NO_STEPS
+	var/obj/power_glow/glow
+
+obj/power_light/proc/setup(kind)
+	glow = new
+	glow.plane = LIGHTING_PLANE
+	glow.color = kind == 1 ? "#ff3a5a" : kind == 2 ? "#3aa0ff" : kind == 15 ? "#ff9a30" : "#b04cff"
+	glow.alpha = 230
+	vis_contents += glow
+
+obj/power_light/proc/size(s)
+	glow?.transform = matrix(0.6 + s * 0.8, 0, 0, 0, 0.6 + s * 0.8, 0)
+
+obj/power_core
+	plane = FIRE_PLANE
+	layer = 7
+	mouse_opacity = 0
+	animate_movement = NO_STEPS
+	var/obj/power_glow/glow
+	var/obj/field_lines/lines
+	var/obj/power_hole/hole
+
+// Hollow Purple's middle: a black horizon with a bright photon ring and turning purple arms, over the energy (so the
+// swirl's middle is dark), under nothing; the bloom lights the ring, not the black.
+obj/power_hole
+	icon = 'icons/orb_hole.dmi'
+	icon_state = "hole"
+	pixel_x = -48
+	pixel_y = -48
+	plane = FIRE_PLANE
+	layer = 8
+	mouse_opacity = 0
+	appearance_flags = RESET_COLOR | RESET_ALPHA | RESET_TRANSFORM | KEEP_APART
+
+obj/power_core/proc/setup(kind)
+	glow = new
+	glow.icon = 'icons/orb_core.png'  // a solid disc: the power's middle is solid colour
+	glow.pixel_x = -32
+	glow.pixel_y = -32
+	glow.blend_mode = BLEND_DEFAULT
+	glow.plane = FIRE_PLANE
+	glow.color = kind == 1 ? "#ff3a62" : kind == 2 ? "#3aa4ff" : kind == 15 ? "#ffb040" : "#b648ff"
+	vis_contents += glow
+	// Its pulse: the core breathes.
+	animate(glow, alpha = 200, time = 2, loop = -1, easing = SINE_EASING)
+	animate(alpha = 255, time = 2, easing = SINE_EASING)
+	if(kind == 3 || kind == 5)  // Hollow Purple: a black hole in the middle, the purple its rim
+		hole = new
+		vis_contents += hole
+	if(kind == 2 || kind == 5)  // the vortices: field lines streaming in
+		lines = new
+		lines.icon_state = "in"
+		lines.color = kind == 2 ? "#a0d0ff" : "#d8a0ff"
+		vis_contents += lines
+
+obj/power_core/proc/size(s)
+	glow?.transform = matrix(s * 0.7, 0, 0, 0, s * 0.7, 0)
+	lines?.transform = matrix(0.5 + s * 0.6, 0, 0, 0, 0.5 + s * 0.6, 0)
+	hole?.transform = matrix(s * 0.62, 0, 0, 0, s * 0.62, 0)
+
+obj/power_glow
+	icon = 'icons/glow.png'      // 160 px, centred on its holder's position
+	pixel_x = -80
+	pixel_y = -80
+	blend_mode = BLEND_ADD
+	mouse_opacity = 0
+	appearance_flags = RESET_COLOR | RESET_ALPHA | KEEP_APART
+
+// Subtle force-field lines round a player (Infinity) or a vortex: faint streaks, the client loops them.
+obj/field_lines
+	icon = 'icons/field_lines.dmi'
+	icon_state = "out"
+	pixel_x = -32                // 96 px, centred on a 32 px sprite
+	pixel_y = -32
+	plane = SMOKE_PLANE          // crisp: no bloom on this plane
+	alpha = 170
+	color = "#d8ecff"
+	mouse_opacity = 0
+	appearance_flags = RESET_COLOR | RESET_ALPHA | RESET_TRANSFORM | KEEP_APART
+
+// The on-screen guide for a Limitless player: the keys, cooldowns and Infinity's meter.
+obj/limitless_hud
+	screen_loc = "WEST:6,SOUTH:6"
+	plane = HUD_PLANE
+	maptext_width = 260
+	maptext_height = 96
+	mouse_opacity = 0
+
+obj/limitless_hud/proc/update(mob/player/P)
+	alpha = P.technique == "limitless" || !P.has_sukuna ? 255 : 110
+	var/t = "<span style='font-family:monospace;font-size:6pt;-dm-text-outline:1px black'>"
+	t += "<span style='color:#d080ff'><b>LIMITLESS</b></span> (aim with the mouse)<br>"
+	var/list/names = list("Red", "Blue", "Hollow Purple", "Infinity", "Purple Explosion")
+	var/list/colours = list("#ff6080", "#60b0ff", "#c070ff", "#e0e0ff", "#b050ff")
+	for(var/i in 1 to 5)
+		var/wait = max(0, P.power_ready[i] - world.time)
+		var/state = i == 4 ? "[P.infinity_on ? "ON" : "off"] [round(P.infinity_meter)]%" : wait ? "[round(wait / 10, 0.1)]s" : "ready"
+		t += "<span style='color:[colours[i]]'>[i] [names[i]]</span> <span style='color:#ccc'>[state]</span><br>"
+	maptext = t + "</span>"
+
+// Started with -params "selftest=powers": a caster fires each power at a dummy in turn; limbs, health, walls broken
+// and energy are logged.
+proc/wall_count()
+	var/n = 0
+	for(var/turf/wall/W in world)
+		n++
+	return n
+
+proc/powers_selftest()
+	sleep(world.params["fast"] ? 10 : 150)  // time for a watcher to connect
+	if(world.params["jet"])  // an NPC holds the flamethrower for 6 s, toward the east; the fire module's cost is logged
+		var/mob/player/npc/J = new(locate(MAP_SIZE + 6, CENTER + 4, 1))
+		add_blood_body(J)
+		sleep(5)
+		var/pixloc/c = bound_pixloc(J, 0)
+		for(var/i in 1 to 360)
+			call_ext(LIB, "byond:FireEmit")(J, c.x + 200, c.y)
+			if(i % 60 == 0)
+				world.log << "jet [i / 60] s: [call_ext(LIB, "byond:FireStats")()] | [call_ext(LIB, "byond:Profile")()]"
+			sleep(world.tick_lag)
+		world.log << "powers: done"
+		return
+	if(world.params["keys"])
+		return
+	if(world.params["sukuna"])
+		sukuna_selftest()
+		return
+	if(world.params["fuse"])  // Blue thrown, then Red into it: they should fuse into Hollow Purple
+		var/mob/player/npc/C = new(locate(MAP_SIZE + 6, CENTER + 8, 1))
+		add_blood_body(C)
+		spawn_dummy()
+		var/mob/player/npc/T = global.dummy
+		T.loc = locate(MAP_SIZE + 14, CENTER + 8, 1)
+		sleep(5)
+		var/pixloc/c = bound_pixloc(C, 0)
+		call_ext(LIB, "byond:PowerCast")(C, 2, c.x + 120, c.y)
+		sleep(8)
+		call_ext(LIB, "byond:PowerCast")(C, 1, c.x + 300, c.y)
+		for(var/i in 1 to 8)
+			sleep(3)
+			world.log << "fuse t=[i * 3]: orbs [call_ext(LIB, "byond:PowerCount")()]; [call_ext(LIB, "byond:LiquidStats")()]"
+			world.log << "powers SHOT f[i]"
+		sleep(30)
+		world.log << "fuse: target limbs [length(T.limbs)], health [round(T.health)], dead [T.dead]"
+		world.log << "powers: done"
+		return
+	var/mob/player/npc/caster = new(locate(MAP_SIZE + 6, CENTER + 8, 1))
+	add_blood_body(caster)
+	var/list/tests = world.params["reds"] ? list(1, 1, 1, 1) : list(1, 2, 3, 5)
+	for(var/n in tests)
+		spawn_dummy()
+		var/mob/player/npc/D = global.dummy
+		D.loc = locate(MAP_SIZE + 12, CENTER + 8, 1)  // six tiles east of the caster, in the open field
+		sleep(5)
+		var/pixloc/t = bound_pixloc(D, 0)
+		var/walls = wall_count()
+		call_ext(LIB, "byond:PowerCast")(caster, n, t.x, t.y)
+		spawn(n == 5 ? 24 : n == 3 ? 20 : n == 2 ? (world.params["early"] ? 6 : 25) : (world.params["early"] ? 6 : 4))  // deciseconds: mid-effect
+			world.log << "powers SHOT [n]: [call_ext(LIB, "byond:LiquidStats")()]"
+			world.log << "  profile: [call_ext(LIB, "byond:Profile")()] | world.cpu [world.cpu]% map_cpu [world.map_cpu]%"
+		sleep(n == 5 ? 160 : n == 3 ? 60 : n == 2 ? 200 : 40)
+		world.log << "powers [n]: dummy limbs [length(D.limbs)], health [round(D.health)], dead [D.dead]; walls [walls] -> [wall_count()]; [call_ext(LIB, "byond:LiquidStats")()]"
+		sleep(20)
+	world.log << "powers: done"
+
+
+// ==== Sukuna (Shrine) ====
+// Sukuna's Finger lies in the field, south of Limitless: walk over it to eat it and get his technique. Keys 1-3 (and
+// Shift+1, Shift+2) at the mouse; Q switches between Limitless and Shrine for someone who has both. powers.cpp does
+// what the moves do to the map, the liquids, the fire and the bodies; everything seen is here, drawn as world objects
+// the clients animate themselves (sukuna_fx), big and bright, so everyone near can see each move.
+#define SUKUNA_COOLDOWNS list("1" = 4, "11" = 45, "2" = 10, "12" = 60, "3" = 100)  // deciseconds
+#define SUKUNA_KINDS list("1" = 11, "11" = 12, "2" = 13, "12" = 14, "3" = 15)        // powers.cpp's kinds
+
+mob/player/var/has_sukuna = FALSE
+mob/player/var/technique = "limitless"   // which technique keys 1-5 use, for someone with both
+mob/player/var/list/sukuna_ready = list()
+mob/player/var/obj/sukuna_hud/sukuna_hud
+mob/player/var/obj/sk_fx/sk_bow          // Divine Flame's bow, while it is drawn
+mob/player/var/obj/sk_fx/sk_arrow        // and its arrow, once loosed
+mob/player/var/charging_open = FALSE     // Divine Flame is being drawn (the key held)
+mob/player/var/open_started = 0
+
+obj/item/sukuna_finger
+	name = "Sukuna's Finger"
+	icon = 'icons/sukuna_finger.png'
+	layer = OBJ_LAYER
+	var/obj/power_glow/aura
+
+obj/item/sukuna_finger/New()
+	..()
+	aura = new
+	aura.plane = FIRE_PLANE
+	aura.layer = 1
+	aura.color = "#ff1830"
+	aura.transform = matrix(0.45, 0, 0, 0, 0.45, 0)
+	vis_contents += aura
+	animate(aura, alpha = 90, time = 6, loop = -1, easing = SINE_EASING)
+	animate(alpha = 255, time = 6, easing = SINE_EASING)
+
+obj/item/sukuna_finger/Crossed(atom/movable/A)
+	var/mob/player/P = A
+	if(istype(P) && P.client && !P.dead && !P.has_sukuna)
+		P.grant_sukuna()
+
+mob/player/proc/grant_sukuna()
+	has_sukuna = TRUE
+	technique = "sukuna"
+	verbs += list(/mob/player/proc/sukuna_dismantle, /mob/player/proc/sukuna_dismantle_rush, /mob/player/proc/sukuna_cleave,
+		/mob/player/proc/sukuna_cleave_rush, /mob/player/proc/sukuna_open, /mob/player/verb/switch_technique)
+	sukuna_hud = new
+	client?.screen += sukuna_hud
+	sukuna_hud.update(src)
+	limitless_hud?.update(src)
+	// Eating it: a red flash over the screen and the name over their head.
+	sukuna_fx(7, 0, 0, 0, 0, 6)
+	if(client)
+		var/obj/screen_flash/F = new
+		client.screen += F
+		animate(F, alpha = 0, time = 12, easing = EASE_IN)
+		spawn(13)
+			client?.screen -= F
+	for(var/mob/player/M in view(8, src))
+		M << "<span style='color:#ff3040'><b>[src] eats Sukuna's Finger.</b></span>"
+	src << "<span style='color:#ff3040'><b>You have Sukuna's technique, Shrine.</b> Right click (or 1) Dismantle where the mouse is (Shift+1: Dismantle Rush), 2 Cleave (Shift+2: Cleave Rush), 3 Divine Flame. Aim with the mouse.[has_limitless ? " Q switches between Limitless and Shrine." : ""]</span>"
+
+obj/screen_flash
+	screen_loc = "SOUTHWEST to NORTHEAST"
+	icon = 'icons/white.png'
+	color = "#ff1020"
+	alpha = 150
+	plane = HUD_PLANE
+	layer = -1
+	mouse_opacity = 0
+
+mob/player/verb/switch_technique()
+	set name = "switch-technique"
+	set hidden = TRUE
+	if(!has_sukuna || !has_limitless)
+		return
+	technique = technique == "sukuna" ? "limitless" : "sukuna"
+	sukuna_hud?.update(src)
+	limitless_hud?.update(src)
+	src << "<span style='color:[technique == "sukuna" ? "#ff3040" : "#c070ff"]'>Technique: <b>[technique == "sukuna" ? "Shrine (Sukuna)" : "Limitless"]</b>.</span>"
+
+// The moves as verbs, in their own tab; the keys call the same.
+mob/player/proc/sukuna_dismantle()
+	set name = "1-Dismantle (right click)"
+	set category = "Sukuna"
+	use_sukuna(1)
+mob/player/proc/sukuna_dismantle_rush()
+	set name = "Shift1-Dismantle-Rush"
+	set category = "Sukuna"
+	use_sukuna(11)
+mob/player/proc/sukuna_cleave()
+	set name = "2-Cleave"
+	set category = "Sukuna"
+	use_sukuna(2)
+mob/player/proc/sukuna_cleave_rush()
+	set name = "Shift2-Cleave-Rush"
+	set category = "Sukuna"
+	use_sukuna(12)
+mob/player/proc/sukuna_open()
+	set name = "3-Divine-Flame"
+	set category = "Sukuna"
+	use_sukuna(3)
+	call_ext(LIB, "byond:PowerRelease")(src)  // from the tab: a tap
+
+mob/player/proc/use_sukuna(n, lx0, ly0, lx1, ly1)
+	if(!has_sukuna || dead)
+		return
+	if(n == 4 || n == 5)
+		src << "<span style='color:#c33'>Maximum Output and Malevolent Shrine come in the next phases.</span>"
+		return
+	var/list/kinds = SUKUNA_KINDS
+	var/key = "[n]"
+	if(!kinds[key])
+		return
+	if(world.time < (sukuna_ready[key] || 0) || (n == 3 && charging_open))
+		return
+	var/list/cd = SUKUNA_COOLDOWNS
+	sukuna_ready[key] = world.time + cd[key]
+	var/ax = client ? client.aim_x : 0, ay = client ? client.aim_y : 0
+	if(!ax && !ay)
+		var/pixloc/c = bound_pixloc(src, 0)
+		ax = c.x + 96
+		ay = c.y
+	if(n == 1 && !isnull(lx0))  // Dismantle along a drawn line
+		call_ext(LIB, "byond:PowerCast")(src, 11, lx1, ly1, lx0, ly0)
+	else
+		call_ext(LIB, "byond:PowerCast")(src, kinds[key], ax, ay)
+	if(n == 3)  // Divine Flame: held, it charges (up to 10 s); the view widens as it does, and eases back after
+		charging_open = TRUE
+		open_started = world.time
+		sukuna_ready[key] = world.time + 600  // the cooldown proper starts when the arrow is loosed
+		spawn()
+			while(charging_open && !dead)
+				widen_view(10 + round(2 * clamp((world.time - open_started - 12) / 88, 0, 1)))
+				sleep(5)
+	sukuna_hud?.update(src)
+	if(world.params["keys"])
+		world.log << "keys: [src] used Shrine move [key]"
+
+// --- Slicing: Dismantle and Cleave cut clean through bodies and pieces ---
+// A slice through A (a body or a piece) along (x0, y0)-(x1, y1): blood.cpp splits its pixels; here the limbs the line
+// divides are masked on both sides (the falling side copied into the new piece), the ones wholly past it move into
+// the piece. Returns list(split parts, whole parts) or null if it missed.
+proc/slice_atom(atom/movable/A, x0, y0, x1, y1, force, pierce)
+	var/list/L = A:limbs
+	if(!length(L))
+		return null
+	var/obj/gib_piece/G = new(A.loc)
+	var/list/r = call_ext(LIB, "byond:BloodSlice")(A, x0, y0, x1, y1, G, force, pierce)
+	if(!islist(r))
+		G.loc = null
+		return null
+	var/hx = r[1], hy = r[2], ang = r[3]
+	var/list/split = r[4], whole = r[5]
+	var/list/extra_split = list(), extra_whole = list()
+	if("head" in whole)  // hair and glasses go with the head
+		extra_whole = list("hair", "glasses")
+	else if("head" in split)
+		extra_split = list("hair", "glasses")
+	G.name = "[istype(A, /obj/gib_piece) ? A.name : "[A.name]'s remains"]"
+	for(var/part in split + extra_split)
+		var/obj/limb/B = L[part]
+		if(!B)
+			continue
+		var/obj/limb/C = new
+		C.icon = B.icon
+		C.icon_state = B.icon_state
+		C.layer = B.layer
+		C.color = B.color
+		C.appearance_flags = B.appearance_flags
+		C.filters = B.filters
+		cut_mask(C, hx, hy, ang, FALSE)
+		G.vis_contents += C
+		G.limbs[part] = C
+		cut_mask(B, hx, hy, ang, TRUE)
+	for(var/part in whole + extra_whole)
+		var/obj/limb/B = L[part]
+		if(!B)
+			continue
+		A.vis_contents -= B
+		G.vis_contents += B
+		G.limbs[part] = B
+		L -= part
+	return list(split, whole)
+
+// A slash crossed this player (powers.cpp): sliced where it crosses. Through the head or the chest: dead, cut in
+// half. Infinity stops it, unless it pierces.
+mob/player/proc/slash_hit(x0, y0, x1, y1, mob/caster, power, pierce)
+	if(infinity_on && !pierce)
+		for(var/mob/player/M in view(8, src))
+			M << "<span style='color:#c070ff'>[src]'s Infinity stops the slash.</span>"
+		return
+	var/was_dead = dead
+	var/list/r = slice_atom(src, x0, y0, x1, y1, 0.35 + 0.3 * power, pierce)
+	if(!r)
+		hurt(8 * power)
+		return
+	var/list/cut = r[1] + r[2]
+	call_ext(LIB, "byond:BloodBurst")(src, round(16 * power))
+	if(("head" in cut) || ("chest" in cut))
+		hurt(health + 1)
+		if(!was_dead)
+			for(var/mob/player/M in view(8, src))
+				M << "<span style='color:#ff3040'><b>[caster] cuts [src] in half!</b></span>"
+	else
+		hurt(24 * power)
+		if(!was_dead)
+			var/list/names = list()
+			for(var/part in r[2])
+				names += replacetext(part, "_", " ")
+			if(length(names))
+				for(var/mob/player/M in view(8, src))
+					M << "<span style='color:#ff3040'>[caster]'s slash takes [src]'s [jointext(names, ", ")]!</span>"
+
+obj/gib_piece/proc/slash_hit(x0, y0, x1, y1, mob/caster, power, pierce)
+	slice_atom(src, x0, y0, x1, y1, 0.3 + 0.3 * power, TRUE)
+
+// --- How Shrine looks ---
+obj/sk_fx
+	mouse_opacity = 0
+	animate_movement = NO_STEPS
+	plane = FIRE_PLANE
+	layer = 9
+
+// Puts an effect object centred on world px (x, y) (1-based), w x h px big.
+proc/sk_place(obj/O, x, y, w, h)
+	var/tx = round((x - 1) / 32), ty = round((y - 1) / 32)
+	O.loc = locate(tx + 1, ty + 1, 1)
+	O.pixel_x = round(x - 1 - tx * 32 - w / 2 + 16)
+	O.pixel_y = round(y - 1 - ty * 32 - h / 2 + 16)
+
+// A line effect: the slash icon (256x24) stretched along (x0, y0)-(x1, y1), `thick` times as thick.
+proc/sk_line_matrix(x0, y0, x1, y1, thick)
+	var/len = max(1, sqrt((x1 - x0) ** 2 + (y1 - y0) ** 2))
+	var/matrix/M = matrix(len / 256, 0, 0, 0, thick, 0)
+	return turn(M, -arctan(x1 - x0, y1 - y0))
+
+proc/sk_drop(obj/O, time)
+	spawn(time)
+		O.loc = null
+
+var/list/sk_names = list("DISMANTLE", "DISMANTLE RUSH", "CLEAVE", "CLEAVE RUSH", "■ OPEN", "SHRINE")
+
+// powers.cpp asks for these: 1 a warning line, 2 a slash, 3 Cleave's mark, 4 a Cleave cut, 5 the bow (size: drawn so
+// far; < 0: the loosed arrow), 6 the explosion, 7 a move's name over the caster (size: which).
+mob/player/proc/sukuna_fx(style, x0, y0, x1, y1, size)
+	switch(style)
+		if(1)  // the warning: a thin dark red line, flickering, where the cut will land
+			var/obj/sk_fx/W = new
+			W.icon = 'icons/slash.png'
+			W.color = "#ff1030"
+			W.alpha = 0
+			sk_place(W, (x0 + x1) / 2, (y0 + y1) / 2, 256, 24)
+			W.transform = sk_line_matrix(x0, y0, x1, y1, 0.12)
+			animate(W, alpha = 230, time = 0.4)
+			animate(alpha = 70, time = 0.4)
+			animate(alpha = 230, time = 0.4)
+			animate(alpha = 0, time = 0.6)
+			sk_drop(W, 20)
+		if(2, 4)  // the cut: a thin crisp line, there for a moment; a faint scar stays on the floor
+			var/obj/sk_fx/S = new
+			S.icon = 'icons/slash.png'
+			S.plane = SMOKE_PLANE        // no bloom: a line, not a beam
+			S.color = "#fff4f4"
+			var/thick = style == 4 ? 0.2 : 0.16
+			sk_place(S, (x0 + x1) / 2, (y0 + y1) / 2, 256, 24)
+			S.transform = sk_line_matrix(x0, y0, x1, y1, thick)
+			animate(S, alpha = 0, time = 2.5, easing = EASE_IN)
+			sk_drop(S, 4)
+			var/obj/sk_fx/C = new  // the scar
+			C.icon = 'icons/slash.png'
+			C.plane = BLOOD_PLANE
+			C.layer = 9
+			C.color = "#1a0003"
+			C.alpha = 150
+			sk_place(C, (x0 + x1) / 2, (y0 + y1) / 2, 256, 24)
+			C.transform = sk_line_matrix(x0, y0, x1, y1, 0.12)
+			animate(C, alpha = 150, time = 40)
+			animate(alpha = 0, time = 25)
+			sk_drop(C, 70)
+		if(3)  // Cleave's mark: a faint red net snaps onto the body, flickers and turns
+			var/obj/sk_fx/M = new
+			M.icon = 'icons/cleave_mark.png'
+			M.plane = SMOKE_PLANE
+			M.layer = 10
+			sk_place(M, x0, y0, 64, 64)
+			M.transform = matrix(3, 0, 0, 0, 3, 0)
+			M.alpha = 0
+			animate(M, transform = turn(matrix(1.3, 0, 0, 0, 1.3, 0), 25), alpha = 150, time = 2, easing = EASE_OUT)
+			animate(alpha = 60, time = 1)
+			animate(alpha = 150, time = 1)
+			animate(transform = turn(matrix(1.6, 0, 0, 0, 1.6, 0), 60), alpha = 0, time = 4)
+			sk_drop(M, 10)
+		if(5)  // the bow, drawn at the hand and aimed (size: the charge, 1 = drawn); then the loosed arrow (-size: its power)
+			var/deg = -arctan(x1 - x0, y1 - y0)
+			if(size >= 0)
+				if(!sk_bow)
+					sk_bow = new /obj/sk_fx/sk_bow
+				sk_place(sk_bow, x0, y0, 64, 64)
+				var/s = (0.7 + 0.5 * min(1, size * 2)) * (1 + 0.12 * (max(1, size) - 1))
+				animate(sk_bow, transform = turn(matrix(s, 0, 0, 0, s, 0), deg), time = 0.3)
+			else
+				if(charging_open)  // loosed: the cooldown starts, the view eases back after it lands (or anyway, later)
+					charging_open = FALSE
+					var/list/cd = SUKUNA_COOLDOWNS
+					sukuna_ready["3"] = world.time + cd["3"]
+					spawn(80)
+						if(!charging_open)
+							widen_view(7)
+				if(istype(sk_bow, /obj/sk_fx/sk_bow))  // the string snaps forward, the bow fades at the hand
+					var/obj/sk_fx/sk_bow/B = sk_bow
+					B.loose()
+					sk_bow = null
+				if(!sk_arrow)
+					sk_arrow = new
+					sk_arrow.layer = 40
+					sk_arrow.icon = 'icons/flame_arrow.dmi'
+					sk_arrow.icon_state = "arrow"
+				sk_place(sk_arrow, x0, y0, 64, 16)
+				var/arrow_s = 1.5 * (1 + 0.45 * (-size - 1))
+				sk_arrow.transform = turn(matrix(arrow_s, 0, 0, 0, arrow_s, 0), deg)
+		if(6)  // the explosion: shock rings, a white flash, an orange glow over everything near
+			if(sk_arrow)
+				sk_arrow.loc = null
+				sk_arrow = null
+			if(sk_bow)
+				sk_bow.loc = null
+				sk_bow = null
+			spawn(15)
+				widen_view(7)
+			var/k = max(1, size), grow = k ** 0.8
+			for(var/i in 0 to 1)
+				var/obj/sk_fx/R = new
+				R.icon = 'icons/shock_ring.png'
+				R.color = i ? "#ff7020" : "#ffffff"
+				sk_place(R, x0, y0, 128, 128)
+				R.transform = matrix(0.2, 0, 0, 0, 0.2, 0)
+				var/rs = (5 - i * 1.5) * grow
+				animate(R, transform = matrix(rs, 0, 0, 0, rs, 0), alpha = 0, time = (6 + i * 3) * sqrt(k), easing = EASE_OUT)
+				sk_drop(R, 12 * sqrt(k) + 2)
+			if(k > 3)  // a big one: a white flash over the screens of everyone who can see it
+				for(var/mob/player/P in players)
+					if(P.client && get_dist(P, locate(round((x0 - 1) / 32) + 1, round((y0 - 1) / 32) + 1, 1)) <= P.sight_view + 4)
+						var/obj/screen_flash/F = new
+						F.color = "#fff2d0"
+						F.alpha = 230
+						P.client.screen += F
+						animate(F, alpha = 0, time = 8 + k * 2, easing = EASE_IN)
+						spawn(9 + k * 2)
+							P?.client?.screen -= F
+			var/obj/sk_fx/L = new
+			L.icon = 'icons/glow.png'
+			L.plane = LIGHTING_PLANE
+			L.layer = 4
+			L.blend_mode = BLEND_ADD
+			L.color = "#ffa040"
+			sk_place(L, x0, y0, 160, 160)
+			L.transform = matrix(4 * grow, 0, 0, 0, 4 * grow, 0)
+			animate(L, alpha = 0, time = 25 * sqrt(k), easing = EASE_IN)
+			sk_drop(L, 25 * sqrt(k) + 1)
+		if(7)  // the move's name, big over the caster, popping in and rising away
+			var/obj/sk_fx/T = new
+			T.plane = 25
+			T.maptext_width = 256
+			T.maptext_height = 32
+			T.maptext_x = -112
+			T.maptext_y = 40
+			var/nm = sk_names[clamp(size, 1, length(sk_names))]
+			T.maptext = "<span style='text-align:center;font-family:Arial Black,Arial;font-weight:bold;font-size:14pt;color:#ff2a3a;-dm-text-outline:2px #200000'>[nm]</span>"
+			T.loc = loc
+			T.pixel_x = step_x
+			T.pixel_y = step_y
+			T.transform = matrix(1.8, 0, 0, 0, 1.8, 0)
+			animate(T, transform = null, time = 1.5, easing = BOUNCE_EASING)
+			animate(pixel_y = T.pixel_y + 18, alpha = 0, time = 10, easing = EASE_IN)
+			sk_drop(T, 12)
+
+// Shrine's guide, bottom left over Limitless's; dimmed when the other technique is the one in use.
+obj/sukuna_hud
+	screen_loc = "WEST:6,SOUTH+2:24"  // over Limitless's guide
+	plane = HUD_PLANE
+	maptext_width = 300
+	maptext_height = 96
+	mouse_opacity = 0
+
+obj/sukuna_hud/proc/update(mob/player/P)
+	var/active = P.technique == "sukuna" || !P.has_limitless
+	alpha = active ? 255 : 110
+	var/t = "<span style='font-family:monospace;font-size:6pt;-dm-text-outline:1px black'>"
+	t += "<span style='color:#ff3040'><b>SHRINE</b></span>[P.has_limitless ? (active ? " (Q: Limitless)" : " (Q to use)") : ""]<br>"
+	var/list/rows = list(list("1", "Dismantle (RMB)", "11", "Rush"), list("2", "Cleave", "12", "Rush"), list("3", "Divine Flame", null, null))
+	for(var/list/row in rows)
+		var/w = max(0, (P.sukuna_ready[row[1]] || 0) - world.time)
+		var/line = "<span style='color:#ff5060'>[row[1]] [row[2]]</span> <span style='color:#ccc'>[w ? "[round(w / 10, 0.1)]s" : "ready"]</span>"
+		if(row[3])
+			var/w2 = max(0, (P.sukuna_ready[row[3]] || 0) - world.time)
+			line += " <span style='color:#ff8090'>Shift: [row[4]]</span> <span style='color:#ccc'>[w2 ? "[round(w2 / 10, 0.1)]s" : "ready"]</span>"
+		t += line + "<br>"
+	t += "<span style='color:#844'>3: hold up to 10 s for a bigger arrow. 4-5: soon</span>"
+	maptext = t + "</span>"
+
+// -params "selftest=powers&sukuna=1": an NPC uses each of Shrine's moves on a fresh dummy; what was cut is logged.
+proc/gib_pieces()
+	var/n = 0
+	for(var/obj/gib_piece/G in world)
+		if(G.loc)
+			n++
+	return n
+
+proc/sukuna_selftest()
+	var/mob/player/npc/C = new(locate(MAP_SIZE + 6, CENTER + 8, 1))
+	add_blood_body(C)
+	for(var/kind in list(11, 13, 12, 14, 15))
+		spawn_dummy()
+		var/mob/player/npc/D = global.dummy
+		var/near = kind == 13 || kind == 14
+		D.loc = locate(MAP_SIZE + (near ? 8 : 11), CENTER + 8, 1)
+		sleep(5)
+		var/pixloc/t = bound_pixloc(D, 0)
+		var/before = gib_pieces()
+		call_ext(LIB, "byond:PowerCast")(C, kind, t.x, t.y + 4)
+		if(kind == 15)
+			for(var/k in 1 to 4)
+				spawn(k * 6)
+					world.log << "powers SHOT 15.[k]"
+		else
+			spawn(kind == 12 ? 6 : 4)
+				world.log << "powers SHOT [kind]"
+		sleep(kind == 15 ? 110 : kind == 12 || kind == 14 ? 80 : 25)
+		world.log << "sukuna [kind]: dummy limbs [length(D.limbs)], health [round(D.health)], dead [D.dead]; pieces +[gib_pieces() - before]; orbs [call_ext(LIB, "byond:PowerCount")()]"
+	world.log << "powers: done"
+
+// --- The view: Divine Flame widens it, step by step, and narrows it back the same way ---
+mob/player/var/sight_view = 7     // client.view; blood/liquid/fov culling (C++) reads it too
+mob/player/var/widened_at = 0
+
+mob/player/var/widen_token = 0
+
+mob/player/proc/widen_view(n)
+	if(!client || world.params["noview"])
+		return
+	widened_at = world.time
+	var/target = n
+	var/token = ++widen_token  // a newer call takes over
+	spawn()
+		while(client && sight_view != target && token == widen_token)
+			sight_view += sight_view < target ? 1 : -1
+			client.view = sight_view
+			for(var/obj/lighting_backdrop/B in client.screen)
+				B.transform = matrix(sight_view * 2 + 1, 0, 0, 0, sight_view * 2 + 1, 0)
+			sleep(1)
+
+// Divine Flame's bow, drawn: the fiery arc, a string of two glowing segments from its tips to the nock, and the
+// arrow on the string. Over the charge the nock is pulled back (from the arc's chord, x 0, to x -18 in the bow's own
+// frame: east is where it aims), so the string bends into a V and the arrow slides back with it; the client animates
+// it all. Turned to the aim as a whole (KEEP_TOGETHER).
+#define BOW_DRAW_TIME 12     // deciseconds: Divine Flame's charge
+#define BOW_TIP_X 0.4        // the arc's tips, in the bow's frame (its middle at 0, 0)
+#define BOW_TIP_Y 24.7
+#define BOW_DRAWN -18        // the nock, fully drawn
+
+obj/sk_fx/sk_bow
+	icon = 'icons/flame_bow.dmi'  // the arc is its own icon: it turns and grows about the bow's middle
+	icon_state = "arc"
+	appearance_flags = KEEP_TOGETHER
+	layer = 40                   // over the fire it gathers
+	var/obj/sk_fx/arrow
+	var/list/strings = list()
+
+// A string segment from a tip (0.4, +-24.7) to the nock (nx, 0): a 1 px dot stretched, turned and moved into place.
+proc/bow_string(nx, top)
+	var/ty = top ? BOW_TIP_Y : -BOW_TIP_Y
+	var/dx = nx - BOW_TIP_X, dy = -ty
+	var/len = sqrt(dx * dx + dy * dy)
+	var/matrix/M = matrix(len, 0, 0, 0, 1.3, 0)
+	M.Turn(-arctan(dx, dy))
+	M.Translate((BOW_TIP_X + nx) / 2, ty / 2)
+	return M
+
+obj/sk_fx/sk_bow/New()
+	..()
+	for(var/top in list(TRUE, FALSE))
+		var/obj/sk_fx/S = new
+		S.icon = 'icons/px.png'
+		S.color = "#ffd070"
+		S.pixel_x = 32  // the 1 px dot at the bow's middle (32, 32 of its 64 px); its transform puts it in place
+		S.pixel_y = 32
+		S.transform = bow_string(0, top)
+		vis_contents += S
+		strings += S
+		animate(S, transform = bow_string(BOW_DRAWN, top), time = BOW_DRAW_TIME, easing = SINE_EASING | EASE_OUT)
+	arrow = new
+	arrow.icon = 'icons/flame_bow.dmi'
+	arrow.icon_state = "nocked"
+	arrow.pixel_x = 32  // its tail on the nock (the arrow's icon is 64 px too, its tail at x 0)
+	vis_contents += arrow
+	animate(arrow, pixel_x = 32 + BOW_DRAWN, time = BOW_DRAW_TIME, easing = SINE_EASING | EASE_OUT)
+	alpha = 0
+	animate(src, alpha = 255, time = 2)
+
+// Let go: the arrow leaves (the flying one takes over), the string snaps back straight, the bow fades.
+obj/sk_fx/sk_bow/proc/loose()
+	vis_contents -= arrow
+	for(var/i in 1 to length(strings))
+		animate(strings[i], transform = bow_string(3, i == 1), time = 0.4, easing = BOUNCE_EASING)
+	animate(src, alpha = 0, time = 5, easing = EASE_IN)
+	sk_drop(src, 6)
+
+// Suicide: drops dead where they stand, and loses Limitless and Shrine (the orb and the finger can be picked up
+// again). Respawn brings them back as usual.
+mob/player/verb/suicide()
+	set name = "Suicide"
+	set desc = "Die on the spot and lose your power ups."
+	if(dead)
+		src << "You are already dead. Use Respawn."
+		return
+	reset_powers()
+	for(var/mob/player/M in view(8, src))
+		M << "<span style='color:#f55'><b>[src] kills themselves.</b></span>"
+	hurt(health + 1)
+	if(!dead)  // nothing stops this one
+		health = 0
+		die()
+
+mob/player/proc/reset_powers()
+	if(infinity_on)
+		set_infinity(FALSE)
+	if(charging_open)
+		call_ext(LIB, "byond:PowerRelease")(src)
+		charging_open = FALSE
+	widen_view(7)
+	verbs -= list(/mob/player/proc/limitless_red, /mob/player/proc/limitless_blue, /mob/player/proc/limitless_purple,
+		/mob/player/proc/limitless_infinity, /mob/player/proc/limitless_explosion,
+		/mob/player/proc/sukuna_dismantle, /mob/player/proc/sukuna_dismantle_rush, /mob/player/proc/sukuna_cleave,
+		/mob/player/proc/sukuna_cleave_rush, /mob/player/proc/sukuna_open, /mob/player/verb/switch_technique)
+	client?.screen -= limitless_hud
+	client?.screen -= sukuna_hud
+	limitless_hud = null
+	sukuna_hud = null
+	has_limitless = FALSE
+	has_sukuna = FALSE
+	technique = "limitless"
+	infinity_meter = 100
+	power_ready = list(0, 0, 0, 0, 0)
+	sukuna_ready = list()
+	src << "<span style='color:#ccc'>Your power ups are gone.</span>"

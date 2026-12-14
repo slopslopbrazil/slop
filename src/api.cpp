@@ -6,6 +6,7 @@
 #include <string>
 #include <unordered_map>
 
+#include <algorithm>
 #include "liquid.h"
 
 namespace sim {
@@ -50,6 +51,9 @@ void trackPlayers(const CByondValue& list, std::vector<Collider>& out, std::vect
             c.vx = ex, c.vy = ey;
             c.x = x, c.y = y;
         }
+        static const u4c varView = Byond_AddGetStrId("sight_view");
+        CByondValue v;
+        c.view = Byond_ReadVarByStrId(&mobs[i], varView, &v) && ByondValue_IsNum(&v) ? std::clamp(ByondValue_GetNum(&v), 3.f, 12.f) : 7.f;
         out.push_back(c);
         onMap.push_back(mobs[i]);
     }
@@ -97,7 +101,7 @@ extern "C" BYOND_EXPORT CByondValue LiquidInit(u4c n, CByondValue v[]) {
         return nullValue();
     }
     vars.init();
-    particles::init(v[0], v[1], n > 3 ? v[3] : nullValue());
+    particles::init(v[0], v[1], n > 3 ? v[3] : nullValue(), n > 4 ? v[4] : nullValue());
     pipes::init(v[2]);
     return num(1);
 }
@@ -170,7 +174,7 @@ extern "C" BYOND_EXPORT CByondValue SetOption(u4c n, CByondValue v[]) {
 // tick took in this library, in microseconds.
 // The server's cost per module, microseconds a tick, smoothed (Profile()).
 namespace {
-const char* const kModules[] = {"players", "liquid particles", "turf water", "wave pool", "fov", "fire", "vapor", "blood", "light"};
+const char* const kModules[] = {"players", "powers", "liquid particles", "turf water", "wave pool", "fov", "fire", "forces", "vapor", "blood", "light"};
 constexpr int kModuleCount = sizeof kModules / sizeof *kModules;
 float moduleUs[kModuleCount] = {}, moduleMax[kModuleCount] = {};
 }  // namespace
@@ -189,9 +193,13 @@ extern "C" BYOND_EXPORT CByondValue LiquidStep(u4c n, CByondValue v[]) {
     std::vector<Collider> players;
     std::vector<CByondValue> mobs;
     if (n) trackPlayers(v[0], players, mobs);
+    lap();
+    powers::step(players, mobs);
     viewRects.clear();
-    constexpr float kHalfView = 7.5f * kTilePx;  // world.view 7: 15 tiles across
-    for (const Collider& c : players) viewRects.push_back({c.x - kHalfView, c.y - kHalfView, c.x + kHalfView, c.y + kHalfView});
+    for (const Collider& c : players) {  // each player's view: client.view tiles each side, and half the middle tile
+        float h = (c.view + 0.5f) * kTilePx;
+        viewRects.push_back({c.x - h, c.y - h, c.x + h, c.y + h});
+    }
     lap();
     std::vector<float> drag;
     particles::step(players, drag);
@@ -204,6 +212,8 @@ extern "C" BYOND_EXPORT CByondValue LiquidStep(u4c n, CByondValue v[]) {
     fov::step(players, mobs);
     lap();
     fire::step(players, mobs);
+    lap();
+    forces::step();
     lap();
     vapor::step();
     lap();
@@ -463,6 +473,29 @@ extern "C" BYOND_EXPORT CByondValue BloodCutLimb(u4c n, CByondValue v[]) {
     return list;
 }
 
+// BloodSlice(mob, x0, y0, x1, y1, piece_obj, force, pierce): a slice clean through the body (or a piece) along that
+// line. Returns list(sprite x, sprite y, angle, split parts, whole parts) for DM to mask the split limbs and move the
+// whole ones into the piece, or null if it missed (or Infinity stopped it, unless pierce).
+extern "C" BYOND_EXPORT CByondValue BloodSlice(u4c n, CByondValue v[]) {
+    if (n < 6) return nullValue();
+    float hx, hy, angle;
+    std::vector<std::string> split, whole;
+    if (!blood::slice(v[0], numOf(v[1]), numOf(v[2]), numOf(v[3]), numOf(v[4]), v[5], n > 6 ? numOf(v[6]) : 0.4f,
+                      n > 7 && ByondValue_IsTrue(&v[7]), hx, hy, angle, split, whole))
+        return nullValue();
+    auto toList = [](const std::vector<std::string>& names) {
+        CByondValue l = nullValue();
+        Byond_CreateList(&l);
+        std::vector<CByondValue> items;
+        for (const std::string& s : names) items.push_back(str(s.c_str()));
+        if (!items.empty()) Byond_WriteList(&l, items.data(), u4c(items.size()));
+        return l;
+    };
+    CByondValue list = nullValue(), items[5] = {num(hx), num(hy), num(angle), toList(split), toList(whole)};
+    if (!Byond_CreateList(&list) || !Byond_WriteList(&list, items, 5)) return nullValue();
+    return list;
+}
+
 // BloodDestroy(mob, parts): blows those parts apart (see blood::destroy).
 extern "C" BYOND_EXPORT CByondValue BloodDestroy(u4c n, CByondValue v[]) {
     if (n < 2) return num(0);
@@ -527,6 +560,21 @@ extern "C" BYOND_EXPORT CByondValue FireCap(u4c n, CByondValue v[]) {
     return num(1);
 }
 
+// PowersInit(light_type, core_type); PowerCast(mob, kind, aim_x, aim_y); PowerInfinity(mob, on).
+extern "C" BYOND_EXPORT CByondValue PowersInit(u4c n, CByondValue v[]) {
+    if (n >= 2) powers::init(v[0], v[1]);
+    return num(1);
+}
+extern "C" BYOND_EXPORT CByondValue PowerCast(u4c n, CByondValue v[]) {
+    if (n < 4) return num(0);
+    float fx = n >= 6 ? numOf(v[4]) : -1, fy = n >= 6 ? numOf(v[5]) : -1;
+    return num(powers::cast(v[0], int(numOf(v[1])), numOf(v[2]), numOf(v[3]), fx, fy) ? 1.f : 0.f);
+}
+extern "C" BYOND_EXPORT CByondValue PowerInfinity(u4c n, CByondValue v[]) {
+    if (n >= 2) powers::infinityOn(v[0], ByondValue_IsTrue(&v[1]));
+    return num(1);
+}
+
 // FireMerge(on): whether crowded fire is drawn as patches.
 extern "C" BYOND_EXPORT CByondValue FireMerge(u4c n, CByondValue v[]) {
     if (n) fire::setMerge(ByondValue_IsTrue(&v[0]));
@@ -548,11 +596,23 @@ extern "C" BYOND_EXPORT CByondValue LiquidClear(u4c, CByondValue[]) {
 
 // LiquidStats(): droplet count, turf water on the floor and still in sources.
 extern "C" BYOND_EXPORT CByondValue LiquidStats(u4c, CByondValue[]) {
-    char buf[128];
-    std::snprintf(buf, sizeof buf, "water droplets %d, blood droplets %d; turf water %.1f on the floor, %.1f in %d sources",
-                  particles::count(particles::Water), particles::count(particles::Blood), pipes::volume(), pipes::reserve(),
-                  pipes::sourceCount());
+    char buf[200];
+    std::snprintf(buf, sizeof buf,
+                  "water droplets %d, blood droplets %d, energy %d/%d/%d (red/blue/purple); turf water %.1f on the floor, "
+                  "%.1f in %d sources",
+                  particles::count(particles::Water), particles::count(particles::Blood), particles::count(particles::EnergyRed),
+                  particles::count(particles::EnergyBlue), particles::count(particles::EnergyPurple), pipes::volume(),
+                  pipes::reserve(), pipes::sourceCount());
     CByondValue ret = nullValue();
     ByondValue_SetStr(&ret, buf);
     return ret;
 }
+
+// PowerRelease(mob): the key held for Divine Flame is let go.
+extern "C" BYOND_EXPORT CByondValue PowerRelease(u4c n, CByondValue v[]) {
+    if (n >= 1) powers::release(v[0]);
+    return num(1);
+}
+
+// PowerCount(): how many orbs are out (charging, flying or holding).
+extern "C" BYOND_EXPORT CByondValue PowerCount(u4c, CByondValue[]) { return num(float(powers::count())); }

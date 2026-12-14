@@ -15,8 +15,9 @@
 namespace sim::fov {
 namespace {
 
-constexpr int kRadiusCells = 34;  // a little past the 15x15-tile view's corner rows (7.5 tiles = 30 blocks)
-constexpr int kViewTiles = 8;     // tiles each side of the player whose darkness is kept up to date
+// Sight reaches a little past the view's edge: (view + 1) tiles = 4 blocks a tile, + 2. The window holds the widest
+// view (12 tiles); each player's own depth and darkness area follow their view.
+constexpr int kRadiusCells = 13 * 4 + 2;
 constexpr int kWin = 2 * kRadiusCells + 1;
 
 // An exact slope n/d, d > 0.
@@ -29,7 +30,7 @@ long ceilDiv(long a, long b) { return -floorDiv(-a, b); }
 
 // The visible blocks of one computation, in a window centred on the origin.
 struct Sight {
-    int ox, oy;
+    int ox, oy, depth = 34;  // blocks out sight reaches
     std::vector<uint8_t> seen = std::vector<uint8_t>(size_t(kWin) * kWin, 0);
     void mark(int x, int y) {
         int wx = x - ox + kRadiusCells, wy = y - oy + kRadiusCells;
@@ -72,7 +73,7 @@ void compute(Sight& s) {
         while (!rows.empty()) {
             Row row = rows.back();
             rows.pop_back();
-            if (row.depth > kRadiusCells) continue;
+            if (row.depth > s.depth) continue;
             // tiles(): round_ties_up(depth * start) .. round_ties_down(depth * end)
             long minCol = floorDiv(2 * row.depth * row.start.n + row.start.d, 2 * row.start.d);
             long maxCol = ceilDiv(2 * row.depth * row.end.n - row.end.d, 2 * row.end.d);
@@ -93,7 +94,7 @@ void compute(Sight& s) {
 }
 
 struct Viewer {
-    int ox = INT32_MIN, oy = INT32_MIN, version = -1;
+    int ox = INT32_MIN, oy = INT32_MIN, version = -1, view = -1;
     std::unordered_map<int, std::pair<CByondValue, int>> images;  // tile index -> darkness image, alpha shown
     bool seen = false;
 };
@@ -119,10 +120,12 @@ void step(const std::vector<Collider>& players, const std::vector<CByondValue>& 
         Viewer& v = viewers[c.id];
         v.seen = true;
         int ox = int(std::floor(c.x / kCellPx)), oy = int(std::floor(c.y / kCellPx));
-        if (ox == v.ox && oy == v.oy && v.version == mapVersion) continue;
-        v.ox = ox, v.oy = oy, v.version = mapVersion;
-        Sight s{ox, oy};
+        int view = int(c.view);
+        if (ox == v.ox && oy == v.oy && v.version == mapVersion && v.view == view) continue;
+        v.ox = ox, v.oy = oy, v.version = mapVersion, v.view = view;
+        Sight s{ox, oy, (view + 1) * 4 + 2};
         compute(s);
+        const int kViewTiles = view + 1;  // tiles each side whose darkness is kept up to date
         const int ptx = int(std::floor(c.x / kTilePx)), pty = int(std::floor(c.y / kTilePx));
         for (int ty = pty - kViewTiles; ty <= pty + kViewTiles; ty++)
             for (int tx = ptx - kViewTiles; tx <= ptx + kViewTiles; tx++) {
