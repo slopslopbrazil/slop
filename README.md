@@ -43,6 +43,7 @@ silent or blank. To use your own:
 | `dances/*.json` | dance animations, converted from Garry's Mod animations by `tools/convert_dance.py` |
 | `icons/ss13_wiki.png` | the NO screen's scrolling background (480 px wide, `NO_WIKI_HEIGHT` tall) |
 | `icons/byond_logo.png` | the NO screen's bouncing logos (32×32) |
+| `icons/nextbot.png` | the nextbot's picture (any size; scaled to 48 px). Without it, a generated placeholder face |
 
 ---
 
@@ -62,10 +63,12 @@ silent or blank. To use your own:
 | Right drag (with Shrine) | Dismantle along the drawn line, at any distance |
 | 1, Shift+1, 2, Shift+2, 3 (hold) | Shrine: Dismantle, Dismantle Rush, Cleave, Cleave Rush, Divine Flame (hold up to 10 s) |
 | Q | Switch between Limitless and Shrine, for someone with both |
+| K | Sandevistan on or off (debug) |
 
 Verbs (Commands tab): `Go-spawn`, `Go-field`, `Go-blood-room`, `Go-water-room`, `Go-wave-pool`, `Switch-liquid`, `Set-color`,
 `Clear-water`, `Clear-blood`, `Toggle-collisions`, `Toggle-sticky`, `Extinguish`, `Simple-fire`, `Change-hair`,
-`Dance`, `NO`, `Respawn`, `Respawn-dummy`, `Gib-dummy`, `Suicide` (die and lose your power ups), `Add`. The powers have
+`Dance`, `NO`, `Respawn`, `Respawn-dummy`, `Gib-dummy`, `Suicide` (die and lose your power ups), `Add`,
+`Sandevistan`, `Spawn-nextbot`, `Remove-nextbots`. The powers have
 their own tabs, `Limitless` and `Sukuna`.
 
 ---
@@ -267,6 +270,33 @@ they cut.
   and the explosion grow with it. The explosion is a fireball, burning ground, shock rings and a crater; at full
   charge it takes out about half the map (whole wall tiles inside the blast become floor at once, only the rim is
   broken block by block).
+
+### Sandevistan (debug)
+
+`Sandevistan` in the Commands tab, or K, toggles it.
+
+- **Stopped time:** while anyone has it on, `LiquidStep` steps only sight and light (`TimeStop`). Liquids, fire,
+  steam, blood, severed pieces, the powers' orbs and the fields' lives all wait where they are, and resume as they
+  were.
+- **Hanging bullets:** a bullet fired during the stop flies 3 ticks (66 px), then hangs in the air until time runs.
+- **The frozen:** everyone without one running cannot walk, click, drag, use powers or be knocked back. Damage they
+  take is held and lands all at once when time runs again. Someone frozen in another's stop can start their own.
+- **Its user:** moves 1.5× as fast, under a green-gold screen tint (the frozen see a drained one). While moving they
+  leave afterimages: snapshots of their limbs drawn as additive neon silhouettes, cycling through six colours. They
+  stay where they were left until the Sandevistan is switched off, then all fade over 0.6 s (at most 600 a user; past
+  that the oldest go first).
+
+### Nextbot
+
+`Spawn-nextbot` (Commands tab) puts a nextbot on an open tile at least 10 tiles away; `Remove-nextbots` clears them.
+
+- A flat picture that chases the nearest living player at 5 px a tick, a little faster than walking, and gibs whoever
+  it touches. Infinity keeps it off, and stopped time holds it.
+- **Pathing:** a breadth-first search over the open tiles from its target's tile, redone every 0.3 s. It heads for the
+  neighbouring tile nearer the target, or straight at them once close. Which tiles are open is reread every 2 s, so
+  drilled and blasted walls open new ways.
+- **Picture:** `icons/nextbot.png` if supplied (see Media), else a generated placeholder face. The one caught sees it
+  fill their screen for a moment.
 
 ### Character, dances and the NO screen
 

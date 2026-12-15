@@ -1,7 +1,7 @@
 // Water test world: a maze on SS13's grid (32px tiles, a 15x15 view), two water simulations and a player who pushes
 // water around. Everything physical runs in C++ (src/) through byondapi; DM only forwards input and ticks it.
 // Build: make; host: make run; join from Fugue's "local server" entry (127.0.0.1:6000).
-#define LIB "./libsim.so"
+#define LIB (world.system_type == MS_WINDOWS ? "./sim.dll" : "./libsim.so")  // Windows: built with 32-bit MinGW
 #define MAP_SIZE 49              // the maze: 16 cells of 3 tiles, plus the outer wall
 #define FIELD_W 32               // the open grass field east of the maze
 #define WORLD_W (MAP_SIZE + FIELD_W)
@@ -744,6 +744,8 @@ client
 		return "power 12"
 	Q
 		return "switch-technique"
+	K
+		return "sandevistan-key"
 	3+UP
 		return "power-up 3"
 	1
@@ -3788,3 +3790,501 @@ mob/player/proc/reset_powers()
 	power_ready = list(0, 0, 0, 0, 0)
 	sukuna_ready = list()
 	src << "<span style='color:#ccc'>Your power ups are gone.</span>"
+
+// --- Sandevistan (debug) ---
+// The Sandevistan verb (Commands tab, or K) stops time for everyone else. LiquidStep holds the world still (TimeStop):
+// liquids, fire, steam, blood, pieces and the powers' orbs wait where they are, and a bullet fired during the stop
+// flies a moment, then hangs in the air. Everyone without a Sandevistan running is frozen: they cannot move or act,
+// and what hits them is held back and lands all at once when time runs again. Whoever has it on moves half as fast
+// again, trailing neon afterimages of their body. Someone frozen inside another's stop can start their own and move.
+
+#define SANDY_SPEED 1.5               // its user's speed, times the usual
+#define SANDY_AFTERIMAGE_EVERY 0.35   // deciseconds between afterimages while moving (about every second tick)
+#define SANDY_AFTERIMAGE_FADE 6       // deciseconds the afterimages take to fade once it is switched off
+#define SANDY_AFTERIMAGE_MAX 600      // most afterimages one user leaves; past it the oldest fade first (~20 s of walking)
+#define SANDY_TINT list(0.85,0.12,0.04, 0.12,1,0.12, 0,0.06,0.72, 0.02,0.05,0)       // the user's view: green-gold
+#define FROZEN_TINT list(0.45,0.4,0.42, 0.42,0.5,0.45, 0.1,0.1,0.2, 0,0,0.04)       // the frozen's view: drained
+#define NO_TINT list(1,0,0, 0,1,0, 0,0,1, 0,0,0)
+
+var/list/time_stoppers = list()       // players whose Sandevistan is running
+var/list/sandy_colours = list("#39ff14", "#b6ff00", "#ffe600", "#ff8a00", "#ff2bd6", "#00e5ff")
+
+mob/player/var/sandy_on = FALSE
+mob/player/var/sandy_next_image = 0
+mob/player/var/sandy_hue = 1
+mob/player/var/list/sandy_images = list()  // the afterimages left this time, oldest first: they stay until it ends
+mob/player/var/frozen_damage = 0      // health lost while frozen, held until time runs again
+
+mob/player/verb/sandevistan()
+	set name = "Sandevistan"
+	set desc = "Stop time for everyone else while you move (toggle; key K)."
+	set_sandevistan(!sandy_on)
+
+client/verb/sandevistan_key()
+	set name = "sandevistan-key"
+	set hidden = TRUE
+	set instant = TRUE
+	var/mob/player/P = mob
+	if(istype(P))
+		P.set_sandevistan(!P.sandy_on)
+
+// Frozen: time is stopped and this body is not one of those stopping it.
+mob/player/proc/time_frozen()
+	return length(time_stoppers) && !sandy_on
+
+mob/player/proc/set_sandevistan(on)
+	if(on == sandy_on)
+		return
+	if(on)
+		if(dead)
+			return
+		flush_frozen_damage()  // frozen in someone else's stop until now: what hit them lands first
+		if(dead)
+			return
+		sandy_on = TRUE
+		sandy_next_image = 0
+		time_stoppers |= src
+		if(length(time_stoppers) == 1)
+			start_time_stop()
+		for(var/mob/player/M in view(8, src))
+			M << "<span style='color:#b6ff00'><b>[src] activates a Sandevistan.</b></span>"
+	else
+		sandy_on = FALSE
+		clear_afterimages()
+		time_stoppers -= src
+		if(!length(time_stoppers))
+			end_time_stop()
+		else if(client)  // still inside someone else's: frozen now, like everyone else
+			client.firing = FALSE
+			if(client.slashing)
+				client.cancel_slash()
+	update_time_view()
+
+proc/start_time_stop()
+	call_ext(LIB, "byond:TimeStop")(TRUE)
+	for(var/mob/player/P in players)
+		if(P.client && !P.sandy_on)
+			P.client.firing = FALSE
+			if(P.client.slashing)
+				P.client.cancel_slash()
+		P.update_time_view()
+
+proc/end_time_stop()
+	call_ext(LIB, "byond:TimeStop")(FALSE)
+	for(var/mob/player/M in blood_bodies.Copy())
+		M.flush_frozen_damage()
+	for(var/mob/player/P in players)
+		P.update_time_view()
+
+mob/player/proc/flush_frozen_damage()
+	if(frozen_damage <= 0)
+		return
+	var/d = frozen_damage
+	frozen_damage = 0
+	hurt(d)
+
+// The screen's colour: green-gold for a Sandevistan's user, drained for the frozen, normal otherwise.
+mob/player/proc/update_time_view()
+	if(!client)
+		return
+	var/list/tint = sandy_on ? SANDY_TINT : time_frozen() ? FROZEN_TINT : NO_TINT
+	animate(client, color = tint, time = sandy_on ? 1.5 : 3, easing = SINE_EASING)
+
+// An afterimage: a snapshot of the body's limbs as they are now, drawn as one neon silhouette left where it was taken.
+// The next one takes the next colour. They all stay until the Sandevistan is switched off, then fade together.
+obj/afterimage
+	plane = FIRE_PLANE            // over the light map, so it glows in the dark
+	layer = 1
+	blend_mode = BLEND_ADD
+	alpha = 200
+	mouse_opacity = 0
+	appearance_flags = KEEP_TOGETHER | PIXEL_SCALE
+	animate_movement = NO_STEPS
+
+mob/player/proc/afterimage()
+	if(!loc || !limbs)
+		return
+	var/obj/afterimage/A = new(loc)
+	A.pixel_x = step_x
+	A.pixel_y = step_y
+	A.transform = transform
+	for(var/part in limbs)
+		var/obj/limb/L = limbs[part]
+		if(!L)
+			continue
+		var/mutable_appearance/M = new(L)
+		M.plane = FLOAT_PLANE
+		// The walk's swing is played by the clients, so the limb's own transform holds only where the loop ends; the
+		// pose this moment of it is worked out instead.
+		var/angle = walking && !dancing ? walk_angle(L.follows || part) : null
+		if(!isnull(angle))
+			M.transform = limb_turn(L, angle)
+		A.overlays += M
+	A.color = afterimage_matrix(sandy_colours[sandy_hue])
+	sandy_hue = sandy_hue % length(sandy_colours) + 1
+	sandy_images += A
+	if(length(sandy_images) > SANDY_AFTERIMAGE_MAX)
+		fade_afterimage(sandy_images[1])
+		sandy_images.Cut(1, 2)
+
+// Where set_walking's loop has a swinging part now: forward to its swing, back through the middle, back to minus its
+// swing and through the middle again, each SWING_TIME long and linear, from when the walk started. Null for a part
+// that does not swing.
+mob/player/var/walk_started = 0
+
+mob/player/set_walking(on)
+	var/was = walking
+	..()
+	if(walking && !was)
+		walk_started = world.time
+
+mob/player/proc/walk_angle(root)
+	var/list/swings = list("r_leg" = LEG_SWING, "l_leg" = -LEG_SWING, "r_arm" = -ARM_SWING, "l_arm" = ARM_SWING)
+	var/swing = swings[root]
+	if(!swing)
+		return null
+	var/period = SWING_TIME * 4
+	var/t = world.time - walk_started
+	t -= round(t / period) * period  // DM's % is for whole numbers only
+	var/f
+	if(t < SWING_TIME)
+		f = t / SWING_TIME
+	else if(t < SWING_TIME * 2)
+		f = 1 - (t - SWING_TIME) / SWING_TIME
+	else if(t < SWING_TIME * 3)
+		f = -(t - SWING_TIME * 2) / SWING_TIME
+	else
+		f = -1 + (t - SWING_TIME * 3) / SWING_TIME
+	return swing * f
+
+mob/player/proc/clear_afterimages()
+	for(var/obj/afterimage/A in sandy_images)
+		fade_afterimage(A)
+	sandy_images.Cut()
+
+proc/fade_afterimage(obj/afterimage/A)
+	animate(A, alpha = 0, time = SANDY_AFTERIMAGE_FADE, easing = EASE_IN)
+	spawn(SANDY_AFTERIMAGE_FADE + 1)
+		A.loc = null
+
+// A colour matrix that fills a sprite with one colour, brighter where the sprite is bright: each pixel's luminance
+// times the colour, over half the colour as a floor.
+proc/afterimage_matrix(hex)
+	var/list/c = rgb2num(hex)
+	var/r = c[1] / 255, g = c[2] / 255, b = c[3] / 255
+	return list(0.18 * r, 0.18 * g, 0.18 * b, 0.35 * r, 0.35 * g, 0.35 * b, 0.07 * r, 0.07 * g, 0.07 * b, 0.5 * r, 0.5 * g, 0.5 * b)
+
+// Every tick (from liquid_loop, through infinity_tick): it ends with its user's death, and leaves afterimages behind
+// while they move.
+mob/player/infinity_tick()
+	..()
+	if(!sandy_on)
+		return
+	if(dead)
+		set_sandevistan(FALSE)
+	else if(last_moved == world.time && world.time >= sandy_next_image)
+		sandy_next_image = world.time + SANDY_AFTERIMAGE_EVERY
+		afterimage()
+
+// Faster while it runs.
+client/speed()
+	. = ..()
+	var/mob/player/P = mob
+	if(istype(P) && P.sandy_on)
+		. = round(. * SANDY_SPEED)
+		mob.glide_size = .
+
+// The frozen do nothing: no walking, clicks, drags, keys or knockback.
+client/walk_tick()
+	var/mob/player/P = mob
+	if(istype(P) && P.time_frozen())
+		return
+	..()
+
+client/Move(loc, dir)
+	var/mob/player/P = mob
+	if(istype(P) && P.time_frozen())
+		return FALSE
+	return ..()
+
+client/MouseDown(object, location, control, params)
+	var/mob/player/P = mob
+	if(istype(P) && P.time_frozen())
+		return
+	. = ..()
+	if(length(time_stoppers))  // no flamethrower in stopped time: its fire could not leave the nozzle
+		firing = FALSE
+
+client/MouseDrag(src_object, over_object, src_location, over_location, src_control, over_control, params)
+	var/mob/player/P = mob
+	if(istype(P) && P.time_frozen())
+		return
+	..()
+
+client/release(list/p)
+	var/mob/player/P = mob
+	if(istype(P) && P.time_frozen())
+		firing = FALSE
+		if(slashing)
+			cancel_slash()
+		return
+	..()
+
+client/map_click(px, py, list/p)
+	var/mob/player/P = mob
+	if(istype(P) && P.time_frozen())
+		return
+	..()
+
+mob/player/use_power(n)
+	if(time_frozen())
+		return
+	..()
+
+mob/player/knockback_tick()
+	if(time_frozen())
+		return
+	..()
+
+// What hits the frozen is held back, and lands when time runs again (or when they start their own Sandevistan).
+mob/player/hurt(damage)
+	if(!dead && !infinity_on && time_frozen())
+		frozen_damage += damage
+		return
+	..()
+
+mob/player/Login()
+	..()
+	update_time_view()  // a respawned client keeps its old mob's screen colour
+
+mob/player/Logout()
+	set_sandevistan(FALSE)
+	..()
+
+mob/player/Stat()
+	..()
+	stat("Sandevistan", sandy_on ? "ON: time is stopped" : length(time_stoppers) ? "frozen: time is stopped" : "off (Commands tab, or K)")
+	stat("Nextbots", length(nextbots))
+
+// --- Nextbot ---
+// A flat picture that chases the nearest living player through the maze and the field, a little faster than anyone
+// walks, and gibs whoever it touches (Infinity keeps it off). Commands tab: Spawn-nextbot, Remove-nextbots. It finds its
+// way by a breadth-first search over the open tiles from its target's tile, every few tenths of a second, and heads
+// for the neighbouring tile nearer the target, or straight at them once close. Stopped time holds it too.
+// Its picture is icons/nextbot.png if there is one (any size; see README, "Media"), else a generated placeholder face.
+
+#define NEXTBOT_SPEED 5          // px a tick: players walk 4
+#define NEXTBOT_REPATH 3         // deciseconds between searches
+#define NEXTBOT_GRID_EVERY 20    // deciseconds between rereads of which tiles are open (the drill and powers open walls)
+#define NEXTBOT_REACH 22         // px between its centre and a player's for a catch (bodies touch at about 18)
+#define NEXTBOT_SIZE 48          // px: its picture's longer side on the map
+#define NEXTBOT_REST 30          // deciseconds it stands still after a catch
+#define NEXTBOT_GRACE 50         // deciseconds it leaves someone alone after they come into being (a respawn lands at
+                                 // the spawn, which may be right where it caught them: without this it would catch the
+                                 // new body every tick, gibbing one per tick until the server drowns)
+
+mob/player/var/born = 0          // world.time this body was made
+
+mob/player/New()
+	..()
+	born = world.time
+
+var/list/nextbots = list()
+var/nextbot_loop_running = FALSE
+var/list/nextbot_open                 // per tile (x + (y - 1) * WORLD_W): TRUE where a nextbot can walk
+var/nextbot_open_time = -1e9
+
+obj/nextbot
+	name = "nextbot"
+	icon = 'icons/nextbot_face.png'
+	plane = PLAYER_UPPER_PLANE
+	layer = MOB_LAYER + 5
+	density = 1
+	bound_x = 8                  // a 16x16 box in the middle of the tile, so it fits the corridors
+	bound_y = 8
+	bound_width = 16
+	bound_height = 16
+	step_size = NEXTBOT_SPEED
+	glide_size = NEXTBOT_SPEED
+	mouse_opacity = 0
+	var/mob/player/target
+	var/next_search = 0
+	var/rest_until = 0           // after a catch it stands still until then
+	var/list/dist               // steps from every tile to the target's, as of the last search (null: no way)
+	var/face_w = 32
+	var/face_h = 32
+
+obj/nextbot/New(loc)
+	..()
+	var/f = media("icons/nextbot.png")
+	if(f)
+		icon = f
+	var/icon/I = icon(icon)
+	face_w = I.Width()
+	face_h = I.Height()
+	var/s = NEXTBOT_SIZE / max(face_w, face_h)
+	transform = matrix(s, 0, 0, 0, s, 0)  // about the picture's centre, which is put on its box's centre, raised a little
+	pixel_x = round(16 - face_w / 2)
+	pixel_y = round(16 - face_h / 2 + face_h * s / 2 - 8)
+	nextbots += src
+	if(!nextbot_loop_running)
+		spawn() nextbot_loop()
+
+obj/nextbot/Bump(atom/A)
+	var/mob/player/P = A
+	if(istype(P) && !length(time_stoppers))
+		catch_player(P)
+
+proc/nextbot_loop()
+	nextbot_loop_running = TRUE
+	while(length(nextbots))
+		if(!length(time_stoppers))
+			for(var/obj/nextbot/B in nextbots)
+				B.tick()
+		sleep(world.tick_lag)
+	nextbot_loop_running = FALSE
+
+// Which tiles are open: floor with no wall blocks left on it. Reread every NEXTBOT_GRID_EVERY.
+proc/nextbot_grid()
+	if(nextbot_open && world.time < nextbot_open_time + NEXTBOT_GRID_EVERY)
+		return nextbot_open
+	nextbot_open_time = world.time
+	nextbot_open = new /list(WORLD_W * MAP_SIZE)
+	for(var/turf/T in block(locate(1, 1, 1), locate(WORLD_W, MAP_SIZE, 1)))
+		nextbot_open[T.x + (T.y - 1) * WORLD_W] = !T.density && !(locate(/obj/wall_block) in T)
+	return nextbot_open
+
+// Breadth-first search from tile (tx, ty) over the open tiles: how many steps each tile is from it (null: no way).
+proc/nextbot_search(tx, ty)
+	var/list/open = nextbot_grid()
+	var/list/d = new /list(WORLD_W * MAP_SIZE)
+	var/start = tx + (ty - 1) * WORLD_W
+	d[start] = 0
+	var/list/queue = list(start)
+	var/head = 1
+	while(head <= length(queue))
+		var/i = queue[head]
+		head++
+		var/x = (i - 1) % WORLD_W + 1, y = round((i - 1) / WORLD_W) + 1
+		var/n = d[i] + 1
+		for(var/j in list(x > 1 ? i - 1 : 0, x < WORLD_W ? i + 1 : 0, y > 1 ? i - WORLD_W : 0, y < MAP_SIZE ? i + WORLD_W : 0))
+			if(j && open[j] && isnull(d[j]))
+				d[j] = n
+				queue += j
+	return d
+
+// The nearest living player, past their grace.
+obj/nextbot/proc/pick_target(pixloc/c)
+	target = null
+	var/best = 1e9
+	for(var/mob/player/P in players)
+		if(P.dead || !P.loc || P.z != z || world.time < P.born + NEXTBOT_GRACE)
+			continue
+		var/pixloc/pc = bound_pixloc(P, 0)
+		var/d = (pc.x - c.x) ** 2 + (pc.y - c.y) ** 2
+		if(d < best)
+			best = d
+			target = P
+
+obj/nextbot/proc/tick()
+	if(!loc || world.time < rest_until)
+		return
+	var/pixloc/c = bound_pixloc(src, 0)
+	if(!c)
+		return
+	if(world.time >= next_search || !target || target.dead || !target.loc)
+		next_search = world.time + NEXTBOT_REPATH
+		pick_target(c)
+		dist = null
+		if(target)
+			var/pixloc/t = bound_pixloc(target, 0)
+			dist = nextbot_search(round((t.x - 1) / 32) + 1, round((t.y - 1) / 32) + 1)
+	if(!target)
+		return
+	var/pixloc/tc = bound_pixloc(target, 0)
+	if(!tc)
+		return
+	if((tc.x - c.x) ** 2 + (tc.y - c.y) ** 2 <= NEXTBOT_REACH ** 2)
+		catch_player(target)
+		return
+	// Where to head: the middle of the neighbouring tile nearer the target, or straight at them in the next tile or
+	// this one (or when there is no way known).
+	var/gx = tc.x, gy = tc.y
+	var/bx = round((c.x - 1) / 32) + 1, by = round((c.y - 1) / 32) + 1
+	var/here = dist?[bx + (by - 1) * WORLD_W]
+	if(!isnull(here) && here > 1)
+		var/best = here
+		for(var/list/o in list(list(-1, 0), list(1, 0), list(0, -1), list(0, 1)))
+			var/nx = bx + o[1], ny = by + o[2]
+			if(nx < 1 || ny < 1 || nx > WORLD_W || ny > MAP_SIZE)
+				continue
+			var/nd = dist[nx + (ny - 1) * WORLD_W]
+			if(!isnull(nd) && nd < best)
+				best = nd
+				gx = (nx - 1) * 32 + 17
+				gy = (ny - 1) * 32 + 17
+	var/mx = clamp(gx - c.x, -NEXTBOT_SPEED, NEXTBOT_SPEED), my = clamp(gy - c.y, -NEXTBOT_SPEED, NEXTBOT_SPEED)
+	if(abs(mx) >= 1)
+		step(src, mx > 0 ? EAST : WEST, round(abs(mx)))
+	if(abs(my) >= 1)
+		step(src, my > 0 ? NORTH : SOUTH, round(abs(my)))
+
+obj/nextbot/proc/catch_player(mob/player/P)
+	if(!P || P.dead || P.infinity_on)  // Infinity: it cannot reach them
+		return
+	if(world.time < rest_until || world.time < P.born + NEXTBOT_GRACE)
+		return
+	rest_until = world.time + NEXTBOT_REST
+	for(var/mob/player/M in view(8, P))
+		M << "<span style='color:#f33'><b>[P] is caught by the nextbot!</b></span>"
+	P.nextbot_scare(src)
+	if(P == target)
+		target = null
+	P.gib()
+
+// The one caught sees its face fill the screen for a moment (a screen object: it stays with the client through the
+// respawn that follows a gib).
+obj/nextbot_scare
+	screen_loc = "CENTER"
+	plane = HUD_PLANE
+	layer = 10
+	mouse_opacity = 0
+
+mob/player/proc/nextbot_scare(obj/nextbot/B)
+	var/client/C = client
+	if(!C)
+		return
+	var/obj/nextbot_scare/S = new
+	S.icon = B.icon
+	S.pixel_x = round(16 - B.face_w / 2)
+	S.pixel_y = round(16 - B.face_h / 2)
+	var/s = (sight_view * 2 + 1) * 32 / max(B.face_w, B.face_h)
+	S.transform = matrix(s * 0.5, 0, 0, 0, s * 0.5, 0)
+	C.screen += S
+	animate(S, transform = matrix(s * 1.1, 0, 0, 0, s * 1.1, 0), time = 2, easing = BOUNCE_EASING | EASE_OUT)
+	animate(alpha = 0, time = 8, easing = EASE_IN)
+	spawn(11)
+		C?.screen -= S
+
+mob/player/verb/spawn_nextbot()
+	set name = "Spawn-nextbot"
+	set desc = "A nextbot appears on an open tile at least 10 tiles away, and starts chasing the nearest player."
+	var/list/open = nextbot_grid()
+	var/turf/at = null
+	for(var/i in 1 to 300)
+		var/x = rand(2, WORLD_W - 1), y = rand(2, MAP_SIZE - 1)
+		if(open[x + (y - 1) * WORLD_W] && get_dist(src, locate(x, y, 1)) >= 10)
+			at = locate(x, y, 1)
+			break
+	if(!at)
+		src << "No open tile far enough away for a nextbot."
+		return
+	new /obj/nextbot(at)
+	world << "<span style='color:#f33'><b>A nextbot has appeared. Run.</b></span>"
+
+mob/player/verb/remove_nextbots()
+	set name = "Remove-nextbots"
+	for(var/obj/nextbot/B in nextbots)
+		B.loc = null
+	nextbots.Cut()
+	src << "The nextbots are gone."
