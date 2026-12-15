@@ -22,7 +22,7 @@ libsim.so: $(OBJ)
 GEN_ICONS = icons/fire.dmi icons/fire_still.dmi icons/fire_light.png icons/spark.png icons/smoke.png icons/lighting.png icons/glow.png \
             icons/white.png icons/lamp.png icons/air.png icons/vapor.png icons/steam.dmi icons/sparks.dmi icons/smoke.dmi icons/bubble.png icons/droplet_blood.png icons/px.png \
             icons/pool_blob.png icons/blood_drop.png icons/blood_stains.dmi icons/tracer.png icons/sword.png icons/cutmask.dmi icons/grass.dmi icons/energy.png icons/holemask.dmi \
-            icons/field_lines.dmi icons/limitless.png icons/orb_core.png icons/orb_hole.dmi icons/sukuna_finger.png icons/slash.png icons/cleave_mark.png icons/flame_bow.dmi icons/flame_arrow.dmi icons/shock_ring.png
+            icons/field_lines.dmi icons/limitless.png icons/orb_core.png icons/orb_hole.dmi icons/sukuna_finger.png icons/slash.png icons/cleave_mark.png icons/flame_bow.dmi icons/flame_arrow.dmi icons/shock_ring.png icons/nextbot_face.png
 build/icons: tools/icons.cpp
 	@mkdir -p build
 	$(CXX) -O2 -std=c++20 -Wall $< -lz -o $@

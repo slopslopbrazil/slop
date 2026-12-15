@@ -39,6 +39,7 @@
 // icons/orb_hole.dmi   96x96 Hollow Purple's black hole: horizon, photon ring, turning accretion arms.
 // icons/orb_core.png   64x64 a power's solid core (tinted in game).
 // icons/limitless.png  32x32 the item that gives the powers.
+// icons/nextbot_face.png 64x64 the nextbot's placeholder face (icons/nextbot.png, if supplied, is used instead).
 // icons/grass.dmi      32x32 four grass variants for the open field.
 // icons/cutmask.dmi    96x96 half-plane masks at 16 angles: where a dynamic cut divides a limb.
 // icons/air.png        14x3 soft white streak: a puff of the air blower's wind, for BYOND's particle system.
@@ -829,6 +830,38 @@ int main(int argc, char** argv) {
                 it[size_t(y) * 32 + x] = {uint8_t(170 + 85 * w), uint8_t(70 + 185 * w), uint8_t(255), uint8_t(255 * a)};
             }
         ok &= writePng(out + "/limitless.png", 32, 32, it);
+    }
+    // The nextbot's placeholder picture (icons/nextbot.png replaces it): a flat cut-out face, 64x64. A pale disc with a
+    // white cut-out border, two big black eyes with pinprick pupils, and a wide dark grin full of teeth.
+    {
+        constexpr int S = 64;
+        Image nb(S * S);
+        for (int y = 0; y < S; y++)
+            for (int x = 0; x < S; x++) {
+                float fx = x + 0.5f - 32, fy = 32 - (y + 0.5f);  // y up
+                float r = std::hypot(fx, fy * 0.92f);
+                if (r > 31) continue;
+                Px c = r > 28.5f ? Px{250, 250, 250, 255} : r > 27 ? Px{40, 30, 30, 255} : Px{232, 214, 196, 255};
+                if (r <= 27) {
+                    float shade = 1 - 0.18f * std::clamp((r - 14) / 13, 0.f, 1.f);  // darker toward the rim
+                    c = {uint8_t(c.r * shade), uint8_t(c.g * shade), uint8_t(c.b * shade), 255};
+                    for (int s = -1; s <= 1; s += 2) {  // the eyes: tall black ovals, a white pinprick high in each
+                        float ex = (fx - s * 10) / 6.5f, ey = (fy - 7) / 9.f;
+                        if (ex * ex + ey * ey <= 1) c = {8, 6, 8, 255};
+                        float px = fx - s * 10 - s * 1.5f, py = fy - 10;
+                        if (px * px + py * py <= 2.2f) c = {255, 255, 255, 255};
+                    }
+                    // The grin: between two arcs below the eyes, teeth as white columns with dark gaps.
+                    float top = -6 - 0.012f * fx * fx * 1.6f, bottom = -10 - 0.028f * (400 - fx * fx);
+                    if (std::abs(fx) < 20 && fy < top && fy > bottom) {
+                        bool gap = int(std::floor(fx + 40)) % 4 == 0;
+                        bool mid = std::abs(fy - (top + bottom) / 2) < 0.9f;  // where the rows of teeth meet
+                        c = gap || mid ? Px{60, 10, 14, 255} : Px{246, 242, 228, 255};
+                    }
+                }
+                nb[size_t(y) * S + x] = c;
+            }
+        ok &= writePng(out + "/nextbot_face.png", S, S, nb);
     }
     // Grass for the open field: four variants of a mottled green ground with blades and the odd flower, so a field of
     // them does not tile visibly.

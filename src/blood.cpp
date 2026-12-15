@@ -570,10 +570,12 @@ struct Bullet {
     u4c shooter;
     CByondValue obj;
     int life = 40;
+    int coast = 0;          // ticks it may still fly while time is stopped (Sandevistan); then it hangs in the air
     bool wall = false;      // it struck a wall: hit_wall plays its spark and removes it
     std::vector<u4c> hit;   // bodies already passed through
 };
 std::vector<Bullet> bullets;
+constexpr int kBulletCoast = 3;  // ticks (66 px) a bullet fired while time is stopped flies before it hangs
 
 // Does the body's current sprite (its pixel ownership, at rest) have a body pixel at world px (x, y)?
 int spriteCell(const Body& b, float x, float y) {
@@ -637,9 +639,17 @@ void shotThrough(Body& b, Bullet& u, float ex, float ey) {
     Byond_CallProcByStrId(&b.mob, procWound, args, 3, &ret);
 }
 
-void stepBullets() {
+// frozen: time is stopped (Sandevistan). Only a bullet fired during the stop moves, for its few ticks of coast, then
+// hangs where it is (still drawn there) until time runs again.
+void stepBullets(bool frozen = false) {
     for (Bullet& u : bullets) {
-        u.life--;
+        if (frozen) {
+            if (u.coast <= 0) continue;
+            u.coast--;
+        } else {
+            u.life--;
+            u.coast = 0;
+        }
         float travelled = 0;
         while (travelled < u.speed && u.energy > 0) {
             float s = std::min(2.f, u.speed - travelled);
@@ -1843,7 +1853,13 @@ void fire(const CByondValue& shooter, float tx, float ty) {
     CByondValue deg = num(std::atan2(dy, dx) * 57.2958f), ret;
     Byond_CallProcByStrId(&obj, Byond_AddGetStrId("aim"), &deg, 1, &ret);
     Bullet u{x + dx * 10, y + dy * 10, dx, dy, 22, 1, uid(&shooter), obj};
+    u.coast = kBulletCoast;  // used up only if time is stopped: it leaves the muzzle, then hangs
     bullets.push_back(u);
+}
+
+// One tick while time is stopped: only bullets fired during the stop move, and only for their coast.
+void stepFrozen() {
+    stepBullets(true);
 }
 
 void step() {

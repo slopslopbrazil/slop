@@ -29,6 +29,9 @@ struct Tracked {
 };
 std::unordered_map<u4c, Tracked> tracked;
 
+// Set by TimeStop() while anyone's Sandevistan is running: LiquidStep then holds the world still.
+bool timeStopped = false;
+
 // Fills `out` with a collider per player on the map and `onMap` with the matching mob.
 void trackPlayers(const CByondValue& list, std::vector<Collider>& out, std::vector<CByondValue>& onMap) {
     u4c len = 0;
@@ -194,30 +197,37 @@ extern "C" BYOND_EXPORT CByondValue LiquidStep(u4c n, CByondValue v[]) {
     std::vector<CByondValue> mobs;
     if (n) trackPlayers(v[0], players, mobs);
     lap();
-    powers::step(players, mobs);
+    // Time stopped (Sandevistan): the world holds still. Nothing that moves on its own is stepped: liquids, fire,
+    // steam, blood, the powers' orbs and the fields' lives all wait where they are, and catch up nothing afterwards,
+    // so time simply resumes. Sight and light still follow the players who can move.
+    const bool stopped = timeStopped;
+    if (!stopped) powers::step(players, mobs);
     viewRects.clear();
     for (const Collider& c : players) {  // each player's view: client.view tiles each side, and half the middle tile
         float h = (c.view + 0.5f) * kTilePx;
         viewRects.push_back({c.x - h, c.y - h, c.x + h, c.y + h});
     }
     lap();
-    std::vector<float> drag;
-    particles::step(players, drag);
-    writeDrag(mobs, drag);
+    if (!stopped) {
+        std::vector<float> drag;
+        particles::step(players, drag);
+        writeDrag(mobs, drag);
+    }
     lap();
-    pipes::step(players);
+    if (!stopped) pipes::step(players);
     lap();
-    waves::step(players);
+    if (!stopped) waves::step(players);
     lap();
     fov::step(players, mobs);
     lap();
-    fire::step(players, mobs);
+    if (!stopped) fire::step(players, mobs);
     lap();
-    forces::step();
+    if (!stopped) forces::step();
     lap();
-    vapor::step();
+    if (!stopped) vapor::step();
     lap();
-    blood::step();
+    if (stopped) blood::stepFrozen();
+    else blood::step();
     lap();
     light::step();
     lap();
@@ -612,6 +622,13 @@ extern "C" BYOND_EXPORT CByondValue LiquidStats(u4c, CByondValue[]) {
 extern "C" BYOND_EXPORT CByondValue PowerRelease(u4c n, CByondValue v[]) {
     if (n >= 1) powers::release(v[0]);
     return num(1);
+}
+
+// TimeStop(on): the Sandevistan's stopped time. While on, LiquidStep steps only sight, light and the bullets fired
+// during the stop (which fly a moment, then hang); everything else waits. DM keeps frozen mobs from acting.
+extern "C" BYOND_EXPORT CByondValue TimeStop(u4c n, CByondValue v[]) {
+    if (n) timeStopped = ByondValue_IsTrue(&v[0]);
+    return num(timeStopped ? 1.f : 0.f);
 }
 
 // PowerCount(): how many orbs are out (charging, flying or holding).

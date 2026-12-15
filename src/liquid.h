@@ -200,6 +200,7 @@ bool catchFire(float x, float y, u4c exclude, u4c& body, int& cell);  // any bod
 bool cellWorld(u4c body, int cell, float& x, float& y);
 void scorch(u4c body, int cell, float amount);
 void step();
+void stepFrozen();  // a tick of stopped time: only bullets fired during the stop fly, briefly, then hang
 std::string stats();
 }  // namespace blood
 
