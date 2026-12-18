@@ -202,7 +202,32 @@ void scorch(u4c body, int cell, float amount);
 void step();
 void stepFrozen();  // a tick of stopped time: only bullets fired during the stop fly, briefly, then hang
 std::string stats();
+// A ragdoll (ragdoll.cpp) poses each body part on its own: `pose` maps the part's sprite px at rest to where it is
+// drawn now (x' = p0 x + p1 y + p2, y' = p3 x + p4 y + p5), before the mob's own transform. Blood then runs downhill
+// on each part and hit tests find each part where it is drawn. clearPose: back to the one transform.
+void setPose(u4c id, int part, const float p[6]);
+void clearPose(u4c id);
 }  // namespace blood
+
+// Ragdolls (ragdoll.cpp): bodies that fall over, are thrown about, writhe, crawl and get up, in their sprite's plane.
+namespace ragdoll {
+void init(const std::vector<std::string>& bloodParts);  // the blood grid's part names, in its order
+// mob's limbs: its assoc list of part name -> /obj/limb. vx, vy: a push (px/s); tip: which way it starts to fall
+// (-1 east .. 1 west); walk: the right leg's swing at the moment (degrees clockwise), 0 standing.
+void start(const CByondValue& mob, const CByondValue& limbs, float vx, float vy, float tip, float walk);
+void stop(const CByondValue& mob);
+bool active(const CByondValue& mob);
+// mode: 0 limp, 1 downed (its muscles act, at strength 0..1), 2 dying (writhes for `ticks`, then limp), 3 getting up.
+void setMode(const CByondValue& mob, int mode, float strength, int ticks);
+void push(const CByondValue& mob, float vx, float vy);  // a shove to the whole body, px/s (vy: up off the floor)
+// A blow at a body pixel (sx, sy, sprite px at rest) along (dx, dy) of `force`; wound: a hand goes to hold it.
+void hit(u4c id, float sx, float sy, float dx, float dy, float force, bool wound);
+void setCrawl(const CByondValue& mob, int dir);           // -1 west, 1 east, 0 still
+void sync(const CByondValue& mob, const CByondValue& limbs);  // after parts are lost
+bool state(const CByondValue& mob, float& leanDeg, float& height, bool& asleep);
+void step();
+int count();
+}  // namespace ragdoll
 
 // The Limitless powers (powers.cpp): orbs built from the other systems (force fields, energy fluid, fire, the drill,
 // blood). Kinds: 1 Red, 2 Blue, 3 Hollow Purple, 5 Purple Explosion; Infinity is a stasis field on the caster.

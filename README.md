@@ -64,11 +64,12 @@ silent or blank. To use your own:
 | 1, Shift+1, 2, Shift+2, 3 (hold) | Shrine: Dismantle, Dismantle Rush, Cleave, Cleave Rush, Divine Flame (hold up to 10 s) |
 | Q | Switch between Limitless and Shrine, for someone with both |
 | K | Sandevistan on or off (debug) |
+| R | Ragdoll: fall down limp, or get back up (WASD crawls while down) |
 
 Verbs (Commands tab): `Go-spawn`, `Go-field`, `Go-blood-room`, `Go-water-room`, `Go-wave-pool`, `Switch-liquid`, `Set-color`,
 `Clear-water`, `Clear-blood`, `Toggle-collisions`, `Toggle-sticky`, `Extinguish`, `Simple-fire`, `Change-hair`,
 `Dance`, `NO`, `Respawn`, `Respawn-dummy`, `Gib-dummy`, `Suicide` (die and lose your power ups), `Add`,
-`Sandevistan`, `Spawn-nextbot`, `Remove-nextbots`. The powers have
+`Sandevistan`, `Spawn-nextbot`, `Remove-nextbots`, `Ragdoll`, `Ragdoll-stats`. The powers have
 their own tabs, `Limitless` and `Sukuna`.
 
 ---
@@ -298,6 +299,35 @@ they cut.
 - **Picture:** `icons/nextbot.png` if supplied (see Media), else a generated placeholder face. The one caught sees it
   fill their screen for a moment.
 
+### Ragdolls
+
+Bodies fall over, get thrown, lie, writhe, crawl and get back up. `src/ragdoll.cpp` simulates each one's skeleton in
+the plane of its sprite (down the sprite is down to the floor, across it is east-west) and poses its limbs. It is an
+active ragdoll in the manner of GMod's Artagdoll, with life and death kept in DM: DM decides when a body goes down,
+how hard its muscles work and when it gets up or dies, and the skeleton acts it out.
+
+- **Skeleton:** 15 points (Verlet, 4 substeps a tick) joined by bones measured from `icons/body.dmi`: a rigid torso,
+  head, upper arms and forearms, thighs and shins, with joint limits, gravity, and the floor at the feet' line with
+  friction. Each limb is drawn by its bone (its transform written only when it moves a pixel or a few degrees).
+- **Going down:** a hard push (a blast or a power's knockback), most single hits of 30 or more, or `Ragdoll` / R. Below
+  20 health, or with a leg gone, a body cannot stand: it stays down and crawls (WASD, 1 px a tick), arms reaching
+  out in turn. Downed bodies do not walk, dance, attack or use powers.
+- **Downed:** while still high it stumbles: it fights to stay up, arms out, legs trying to step, and gives way over a
+  second or so. On the floor it writhes (knees drawn up, arms moving), and a hand finds the latest wound and holds it.
+  How hard it all works follows health. The muscles pose the body without moving it (no net push or turn), so a body
+  writhing on the floor neither swims across it nor rolls over; on the floor it slides only just after a push.
+- **Getting up:** after its time down (3 s or more, longer the harder the push), when it can stand, the skeleton is
+  drawn back to standing over 0.7 s and the limbs return to the normal animation. Knocked down again while rising,
+  it falls again.
+- **Death:** the body falls (the old 90 degree turn is gone). Awake at the end it struggles for about 2 s, weaker each
+  moment, then goes limp; a lost head or a hit of 60 or more kills it limp at once. A corpse settles and then sleeps
+  (no cost) until something hits it.
+- **Hits:** a bullet, cut or blow shoves the struck limb where it is drawn. Blood knows each limb's pose: it runs
+  downhill on every limb as it lies, drops leave from where the limb is, and shots hit the limb where it is drawn.
+  A part cut off a ragdoll flies off as a piece; the rest of the skeleton carries on without it.
+- The body drags its mob along when it falls sideways (a lying body is longer than it is tall), up to 4 px a tick and
+  never through walls. Stopped time (Sandevistan) holds ragdolls still.
+
 ### Character, dances and the NO screen
 
 - **Limb body:** 13 parts plus hair and glasses, with joints, a walking swing, and short hairstyles for
@@ -369,6 +399,7 @@ Observed during active play: about 67 MB RAM and about 86% of one core.
 | `src/light.cpp`, `src/fov.cpp` | Lighting; field of view |
 | `src/dig.cpp`, `src/maze.cpp`, `src/nophys.cpp` | Drill; maze and field; NO-screen logo physics |
 | `src/forces.cpp`, `src/powers.cpp` | Force fields; Limitless and Shrine |
+| `src/ragdoll.cpp` | Ragdolls: skeletons, muscles and behaviours, limb poses |
 | `tools/icons.cpp` | Generates every procedural sprite (fire, steam, sparks, smoke, light, stains, masks…) |
 | `tools/build_body.py`, `tools/convert_dance.py` | Builds the limb and hair sprites; converts dance animations |
 

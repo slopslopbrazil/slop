@@ -746,6 +746,8 @@ client
 		return "switch-technique"
 	K
 		return "sandevistan-key"
+	R
+		return "ragdoll-key"
 	3+UP
 		return "power-up 3"
 	1
@@ -4288,3 +4290,298 @@ mob/player/verb/remove_nextbots()
 		B.loc = null
 	nextbots.Cut()
 	src << "The nextbots are gone."
+
+// --- Ragdolls ---
+// Bodies fall over, get thrown, lie, writhe, crawl and get back up: ragdoll.cpp simulates each one's skeleton in the
+// plane of its sprite and poses its limbs. It is an active ragdoll in the manner of GMod's Artagdoll, with the life of a
+// body kept in DM (as Z-City's organism keeps it for the NPC Rework): DM decides when a body goes down, how hard its
+// muscles work, and when it gets up or dies; the skeleton only acts it out.
+//
+//   standing --knocked down--> downed --get up--> getting up --> standing
+//                                 |
+//                                 +--death--> a corpse (writhes a moment if it died awake, then limp; settles still)
+//
+// Knocked down by: a hard push (a blast, a power's knockback), one hit of RAGDOLL_HIT_DAMAGE or more (most of the
+// time), or the Ragdoll command (R). A body below RAGDOLL_COLLAPSE health, or missing a leg, cannot stand: it stays
+// down and crawls (WASD, slowly). Downed, its muscles work as hard as it is well (health): it stumbles while it is
+// still high, writhes on the floor, and a hand holds its latest wound. Death plays out the same way: the old 90 degree
+// turn is gone, the body simply falls. A head lost or a crushing blow (RAGDOLL_INSTANT) kills it limp at once.
+#define RAGDOLL_KNOCK_SPEED 6     // knockback px a tick that knocks a body down
+#define RAGDOLL_HIT_DAMAGE 30     // one hit this hard knocks a body down (RAGDOLL_HIT_CHANCE % of the time)
+#define RAGDOLL_HIT_CHANCE 65
+#define RAGDOLL_COLLAPSE 20       // below this health a body cannot stand
+#define RAGDOLL_INSTANT 60        // a killing hit this hard leaves no last struggle
+#define RAGDOLL_DOWN 30           // deciseconds down after a knockdown, at least
+#define RAGDOLL_GETUP 9           // deciseconds the get-up takes
+#define RAGDOLL_DYING 110         // ticks (60 a second) a body that died awake writhes for
+#define CRAWL_SPEED 1             // px a tick, crawling
+
+#define RAG_NONE 0
+#define RAG_DOWN 1
+#define RAG_GETUP 2
+#define RAG_DEAD 3
+
+mob/player/var/ragdoll = RAG_NONE
+mob/player/var/down_until = 0     // world.time it may get up
+mob/player/var/getup_at = 0       // world.time the get-up ends
+mob/player/var/stay_down = FALSE  // went down by choice (R): gets up only when asked
+mob/player/var/crawl_dir = 0
+mob/player/var/last_hit = 0       // the damage of the last hit that landed
+obj/limb/var/ragged = FALSE       // posed by a ragdoll: nothing else may set its transform
+
+// ragdoll.cpp poses a limb (BYOND's matrix, sprite terms) and moves its mob when the body drifts off it.
+obj/limb/proc/rag_pose(a, b, c, d, e, f)
+	transform = fit(matrix(a, b, c, d, e, f))
+
+mob/player/proc/rag_drift(px)
+	var/before = (x - 1) * world.icon_size + step_x
+	step(src, px > 0 ? EAST : WEST, abs(px))
+	return (x - 1) * world.icon_size + step_x - before
+
+// How hard a downed body's muscles work: as well as it is, never quite nothing while it is awake.
+mob/player/proc/rag_strength()
+	return clamp(health / 70, 0.3, 1)
+
+mob/player/proc/can_stand()
+	if(dead || health < RAGDOLL_COLLAPSE)
+		return FALSE
+	for(var/part in list("r_leg", "l_leg", "r_calf", "l_calf"))
+		if(!limbs?[part])
+			return FALSE
+	return TRUE
+
+// Down it goes: pushed (vx, vy: knockback px a tick), for at least `time` deciseconds.
+mob/player/proc/fall_down(vx = 0, vy = 0, time = RAGDOLL_DOWN)
+	if(!limbs || !loc)
+		return
+	down_until = max(down_until, world.time + time)
+	var/speed = sqrt(vx * vx + vy * vy)
+	if(ragdoll)
+		if(ragdoll == RAG_GETUP)  // knocked down again while rising
+			ragdoll = RAG_DOWN
+			call_ext(LIB, "byond:RagdollMode")(src, 1, rag_strength(), 0)
+		call_ext(LIB, "byond:RagdollPush")(src, clamp(vx * 8, -160, 160), min(speed * 6, 150))
+		return
+	if(dancing)
+		stop_dance()
+	var/walk = walking ? walk_angle("r_leg") : 0
+	if(walking)
+		set_walking(FALSE)
+	transform = null
+	for(var/part in limbs)
+		var/obj/limb/L = limbs[part]
+		animate(L)  // stop whatever it was playing (the walk, a dent's spring)
+		L.ragged = TRUE
+	// It tips the way it was pushed, else either way.
+	var/tip = vx > 0.2 ? -1 : vx < -0.2 ? 1 : pick(-1, 1)
+	call_ext(LIB, "byond:RagdollStart")(src, limbs, clamp(vx * 8, -160, 160), min(speed * 6, 150), tip * (0.6 + rand() * 0.6), walk || 0)
+	ragdoll = RAG_DOWN
+	crawl_dir = 0
+	if(dead)
+		ragdoll = RAG_DEAD
+		call_ext(LIB, "byond:RagdollMode")(src, 0, 0, 0)
+	else
+		call_ext(LIB, "byond:RagdollMode")(src, 1, rag_strength(), 0)
+
+mob/player/proc/get_up()
+	if(ragdoll != RAG_DOWN || !can_stand())
+		return FALSE
+	ragdoll = RAG_GETUP
+	stay_down = FALSE
+	getup_at = world.time + RAGDOLL_GETUP
+	call_ext(LIB, "byond:RagdollMode")(src, 3, 1, 0)
+	return TRUE
+
+// Back on its feet: the limbs go back to the normal animation.
+mob/player/proc/end_ragdoll()
+	call_ext(LIB, "byond:RagdollStop")(src)
+	for(var/part in limbs)
+		var/obj/limb/L = limbs[part]
+		L.ragged = FALSE
+		animate(L, transform = null, time = 1)
+	ragdoll = RAG_NONE
+	crawl_dir = 0
+
+// Every tick, with the knockback: a downed body gets up when it can and its time is up.
+mob/player/proc/ragdoll_tick()
+	switch(ragdoll)
+		if(RAG_DOWN)
+			if(!stay_down && world.time >= down_until)
+				get_up()
+		if(RAG_GETUP)
+			if(world.time >= getup_at)
+				end_ragdoll()
+
+mob/player/knockback_tick()
+	..()
+	if(ragdoll && !time_frozen() && !length(time_stoppers))
+		ragdoll_tick()
+
+// A hard push knocks a body down; a ragdoll is shoved.
+mob/player/knock(vx, vy)
+	..()
+	var/speed = sqrt(vx * vx + vy * vy)
+	if(ragdoll || speed >= RAGDOLL_KNOCK_SPEED)
+		fall_down(vx, vy, RAGDOLL_DOWN + speed * 2)
+
+// A hard hit knocks a body down (it falls the way the hit came from: unknown here, so either way); too hurt to stand,
+// it collapses.
+mob/player/hurt(damage)
+	var/was = health
+	last_hit = damage
+	..()
+	if(dead || health >= was || !limbs)
+		return
+	if(health < RAGDOLL_COLLAPSE)
+		fall_down(0, 0, RAGDOLL_DOWN)
+	else if(was - health >= RAGDOLL_HIT_DAMAGE && prob(RAGDOLL_HIT_CHANCE))
+		fall_down(0, 0, RAGDOLL_DOWN)
+	if(ragdoll == RAG_DOWN)
+		call_ext(LIB, "byond:RagdollMode")(src, 1, rag_strength(), 0)
+
+// Death: the body falls (or, already down, stops fighting). Awake at the end, it struggles a moment and goes still;
+// a head lost or a crushing blow kills it limp. blood.cpp is told it is dead (its wounds stop pumping); the ragdoll
+// tells it how each part lies.
+mob/player/die()
+	if(dead)
+		return
+	dead = TRUE
+	drop_sword()
+	density = FALSE
+	var/instant = !limbs?["head"] || last_hit >= RAGDOLL_INSTANT
+	if(ragdoll == RAG_GETUP)
+		ragdoll = RAG_DOWN
+	if(!ragdoll)
+		fall_down(0, 0, 0)
+	ragdoll = RAG_DEAD
+	stay_down = FALSE
+	call_ext(LIB, "byond:BloodSetTransform")(src, 1, 0, 0, 0, 1, 0, TRUE)
+	call_ext(LIB, "byond:RagdollMode")(src, instant ? 0 : 2, 0.9, RAGDOLL_DYING)
+	show_health()
+	for(var/mob/player/P in view(7, src))
+		P << "<span style='color:#f55'><b>[src] dies.</b></span>"
+	if(client)
+		src << "You died. Use Respawn to come back as a new person (your body stays here)."
+
+// Parts cut off a ragdoll leave it; a lost leg puts its owner on the floor for good.
+mob/player/sever_parts(list/parts, force, label, vital)
+	if(ragdoll)
+		for(var/part in parts | list("hair", "glasses"))
+			var/obj/limb/L = limbs?[part]
+			if(L)  // it flies as a piece from where it was, but in its own shape
+				L.ragged = FALSE
+				L.transform = null
+	. = ..()
+	ragdoll_lost_parts()
+
+mob/player/explode_part(group)
+	. = ..()
+	ragdoll_lost_parts()
+
+mob/player/proc/ragdoll_lost_parts()
+	if(ragdoll)
+		call_ext(LIB, "byond:RagdollSync")(src, limbs)
+	if(!dead && !can_stand())
+		fall_down(0, 0, RAGDOLL_DOWN)
+
+mob/player/gib()
+	if(ragdoll)  // every part flies off as a piece: nothing is left to pose
+		for(var/part in limbs)
+			var/obj/limb/L = limbs[part]
+			L.ragged = FALSE
+			L.transform = null
+		call_ext(LIB, "byond:RagdollStop")(src)
+		ragdoll = RAG_DEAD
+	..()
+
+obj/limb/dent(hx, hy, angle)
+	if(ragged)  // a ragdoll owns its transform
+		return
+	..()
+
+// A body on the floor does not walk, dance or swing; it crawls.
+mob/player/set_walking(on)
+	if(ragdoll && on)
+		return
+	..()
+
+mob/player/start_dance(list/D)
+	if(ragdoll)
+		return
+	..()
+
+client/walk_tick()
+	var/mob/player/P = mob
+	if(istype(P) && P.ragdoll)
+		if(P.ragdoll == RAG_DOWN && !P.dead && !P.time_frozen())
+			P.crawl((held["D"] ? 1 : 0) - (held["A"] ? 1 : 0), (held["W"] ? 1 : 0) - (held["S"] ? 1 : 0))
+		return
+	..()
+
+mob/player/proc/crawl(dx, dy)
+	var/dir_now = dx || (dy ? (crawl_dir || 1) : 0)
+	if(dir_now != crawl_dir)
+		crawl_dir = dir_now
+		call_ext(LIB, "byond:RagdollCrawl")(src, crawl_dir)
+	if(dx)
+		step(src, dx > 0 ? EAST : WEST, CRAWL_SPEED)
+	if(dy)
+		step(src, dy > 0 ? NORTH : SOUTH, CRAWL_SPEED)
+
+client/Move(loc, dir)
+	var/mob/player/P = mob
+	if(istype(P) && P.ragdoll)
+		return FALSE
+	return ..()
+
+client/MouseDown(object, location, control, params)
+	var/mob/player/P = mob
+	if(istype(P) && P.ragdoll && !P.dead)
+		return
+	..()
+
+mob/player/use_power(n)
+	if(ragdoll)
+		return
+	..()
+
+// The Ragdoll command (Commands tab, or R): fall down where you stand, and get up again.
+mob/player/verb/ragdoll_verb()
+	set name = "Ragdoll"
+	set desc = "Fall down limp, or get back up (toggle; key R)."
+	toggle_ragdoll()
+
+client/verb/ragdoll_key()
+	set name = "ragdoll-key"
+	set hidden = TRUE
+	set instant = TRUE
+	var/mob/player/P = mob
+	if(istype(P))
+		P.toggle_ragdoll()
+
+mob/player/proc/toggle_ragdoll()
+	if(dead || time_frozen())
+		return
+	if(ragdoll == RAG_DOWN)
+		if(!can_stand())
+			src << "You cannot stand[health < RAGDOLL_COLLAPSE ? ": you are too badly hurt" : " on what is left of your legs"]. WASD crawls."
+		else if(world.time < down_until && !stay_down)
+			src << "You are still reeling."
+		else
+			get_up()
+		return
+	if(ragdoll)
+		return
+	fall_down(0, 0, 5)
+	stay_down = TRUE
+
+mob/player/Stat()
+	..()
+	var/state = list("standing", "down (R gets up)", "getting up", "dead")[ragdoll + 1]
+	if(ragdoll == RAG_DOWN && !can_stand())
+		state = "down: cannot stand (WASD crawls)"
+	stat("Ragdoll", state)
+
+mob/player/verb/ragdoll_count()
+	set name = "Ragdoll-stats"
+	src << "Ragdolls: [call_ext(LIB, "byond:RagdollCount")()] bodies simulated."

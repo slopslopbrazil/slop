@@ -118,6 +118,8 @@ std::string partNames[16];
 int partCount = 0;
 int8_t owner[kS * kS];       // part index per sprite pixel (y up), -1 none
 bool isFoot[16];
+int torsoPart = -1;          // the chest: a posed body's whole-body pose (its lean, its gravity)
+std::vector<int> hitOrder;   // parts from the top-drawn down: a posed body's pixel at a point is the topmost part's
 
 // A body's key: the value's type with its ref. ByondValue_GetRef alone is only an index within the type (the first
 // mob's is 0, and a mob and an obj can share one), so on its own it is not unique, and 0 must mean "none".
@@ -198,26 +200,82 @@ struct Body {
     int shownX = INT_MIN, shownY = INT_MIN, shownAngle = INT_MIN, tx = INT_MIN, ty = INT_MIN;
     float gx = 0, gy = -1;   // gravity in sprite space, unit
     float lying = 0;         // 0 standing .. 1 on its side: |sin| of its turn
+    // A ragdoll poses each part on its own (ragdoll.cpp): sprite px at rest -> where the part is drawn, before the
+    // transform above; and each part's own gravity and lying. The body's gx, gy and lying are then its chest's.
+    bool posed = false;
+    bool hasPose[16] = {};
+    float pose[16][6];
+    float pgx[16], pgy[16], plying[16];
 
-    void setTransform(float a, float b, float c, float d, float e, float f) {
-        ta = a, tb = b, tc = c, td = d, te = e, tf = f;
+    // Gravity and lying for linear part (a, b; d, e) of a transform from sprite space to the screen.
+    static void downOf(float a, float b, float d, float e, float& ox_, float& oy_, float& ly) {
         float det = a * e - b * d;
         if (std::abs(det) < 1e-6f) det = 1e-6f;
         // Screen-down (0, -1) through the inverse of the linear part.
-        float ux = b / det, uy = -a / det, len = std::hypot(ux, uy);
-        gx = ux / len, gy = uy / len;
-        lying = std::abs(d) / std::max(1e-6f, std::hypot(a, d));
+        float ux = b / det, uy = -a / det, len = std::max(1e-6f, std::hypot(ux, uy));
+        ox_ = ux / len, oy_ = uy / len;
+        ly = std::abs(d) / std::max(1e-6f, std::hypot(a, d));
+    }
+    void refreshPoses() {
+        for (int k = 0; k < 16; k++) {
+            if (!hasPose[k]) continue;
+            const float* p = pose[k];
+            // The mob's linear part after the part's.
+            float a = ta * p[0] + tb * p[3], b = ta * p[1] + tb * p[4], d = td * p[0] + te * p[3], e = td * p[1] + te * p[4];
+            downOf(a, b, d, e, pgx[k], pgy[k], plying[k]);
+        }
+        if (posed && torsoPart >= 0 && hasPose[torsoPart]) gx = pgx[torsoPart], gy = pgy[torsoPart], lying = plying[torsoPart];
+        else downOf(ta, tb, td, te, gx, gy, lying);
+    }
+    void setTransform(float a, float b, float c, float d, float e, float f) {
+        ta = a, tb = b, tc = c, td = d, te = e, tf = f;
+        refreshPoses();
+    }
+    // The posed part a sprite point belongs to (its cell's owner, else the chest), or -1 if the body is not posed.
+    int poseAt(float sx, float sy) const {
+        if (!posed) return -1;
+        int cx = std::clamp(int(std::floor(sx)), 0, kS - 1), cy = std::clamp(int(std::floor(sy)), 0, kS - 1);
+        int k = owner[cy * kS + cx];
+        if (k < 0 || !hasPose[k]) k = torsoPart;
+        return k >= 0 && hasPose[k] ? k : -1;
+    }
+    void unpose(int k, float& sx, float& sy) const {
+        const float* m = pose[k];
+        float det = m[0] * m[4] - m[1] * m[3];
+        if (std::abs(det) < 1e-6f) return;
+        float rx = sx - m[2], ry = sy - m[5];
+        sx = (m[4] * rx - m[1] * ry) / det, sy = (-m[3] * rx + m[0] * ry) / det;
     }
     // A sprite point (cell coordinates, y up) to world px.
     void toWorld(float sx, float sy, float& x, float& y) const {
+        int k = poseAt(sx, sy);
+        if (k >= 0) {
+            const float* m = pose[k];
+            float px = m[0] * sx + m[1] * sy + m[2];
+            sy = m[3] * sx + m[4] * sy + m[5], sx = px;
+        }
         float u = sx - 16, v = sy - 16;
         x = ox + 16 + ta * u + tb * v + tc, y = oy + 16 + td * u + te * v + tf;
     }
-    // A world point to sprite coordinates.
-    void toSprite(float x, float y, float& sx, float& sy) const {
+    // A world point to the sprite as drawn (posed parts where they are now).
+    void toDrawn(float x, float y, float& sx, float& sy) const {
         float rx = x - (ox + 16) - tc, ry = y - (oy + 16) - tf, det = ta * te - tb * td;
         if (std::abs(det) < 1e-6f) det = 1e-6f;
         sx = (te * rx - tb * ry) / det + 16, sy = (-td * rx + ta * ry) / det + 16;
+    }
+    // A world point to sprite coordinates (a posed body: through its chest's pose).
+    void toSprite(float x, float y, float& sx, float& sy) const {
+        toDrawn(x, y, sx, sy);
+        if (posed && torsoPart >= 0 && hasPose[torsoPart]) unpose(torsoPart, sx, sy);
+    }
+    float lyingAt(float sx, float sy) const {
+        int k = poseAt(sx, sy);
+        return k >= 0 ? plying[k] : lying;
+    }
+    void gravityAt(int cell, float& x, float& y) const {
+        int k = posed ? owner[cell] : -1;
+        if (k >= 0 && hasPose[k]) x = pgx[k], y = pgy[k];
+        else x = gx, y = gy;
     }
     bool has(int i) const { return i >= 0 && i < kS * kS && mask[i]; }
     bool has(int x, int y) const { return x >= 0 && y >= 0 && x < kS && y < kS && mask[y * kS + x]; }
@@ -227,9 +285,9 @@ struct Body {
     void dropStart(float cx, float cy, float& wx, float& wy, float& z) const {
         float x, y;
         toWorld(cx + 0.5f, cy + 0.5f, x, y);
-        float ground = (1 - lying) * (oy + 2) + lying * y;
+        float ly = lyingAt(cx + 0.5f, cy + 0.5f), ground = (1 - ly) * (oy + 2) + ly * y;
         wx = x * kM, wy = ground * kM;
-        z = std::max(0.02f, (y - ground) * kM) + lying * 0.06f + lift * kM;
+        z = std::max(0.02f, (y - ground) * kM) + ly * 0.06f + lift * kM;
     }
 };
 std::vector<Body*> bodies;
@@ -580,6 +638,17 @@ constexpr int kBulletCoast = 3;  // ticks (66 px) a bullet fired while time is s
 // Does the body's current sprite (its pixel ownership, at rest) have a body pixel at world px (x, y)?
 int spriteCell(const Body& b, float x, float y) {
     float fx, fy;
+    if (b.posed) {  // a ragdoll: the topmost part drawn there, each through its own pose
+        b.toDrawn(x, y, fx, fy);
+        for (int k : hitOrder) {
+            if (!b.hasPose[k]) continue;
+            float sx = fx, sy = fy;
+            b.unpose(k, sx, sy);
+            int cx = int(std::floor(sx)), cy = int(std::floor(sy));
+            if (b.has(cx, cy) && owner[cy * kS + cx] == k) return cy * kS + cx;
+        }
+        return -1;
+    }
     b.toSprite(x, y, fx, fy);
     int sx = int(std::floor(fx)), sy = int(std::floor(fy));
     if (!b.has(sx, sy)) return -1;
@@ -611,6 +680,7 @@ void shotThrough(Body& b, Bullet& u, float ex, float ey) {
     if (entry < 0) return;
     int part = owner[entry];
     bool arterial = unit(rng) < arteryChance(part);
+    ragdoll::hit(b.id, entry % kS + 0.5f, entry / kS + 0.5f, u.dx, u.dy, 1.f, true);  // a ragdoll is shoved, and holds it
     markHole(b, entry % kS, entry / kS, 0);
     // Back-spatter: a fine spray out of the entry, back toward the shooter.
     spatter(b, entry % kS, entry / kS, 4, std::atan2(-u.dy, -u.dx), 0.5f, 2, 5);
@@ -800,7 +870,9 @@ void flowBody(Body& b) {
         float pin = c.f >= filmCap * 0.9f ? kBodyPinWet : kBodyPinDry;
         // Downhill is gravity in sprite space (b.gx, b.gy): down the sprite while standing, across it when lying.
         // The cell gravity points at most strongly is the one under it; with no body there, blood hangs and drips.
-        int ddx = std::abs(b.gx) > std::abs(b.gy) ? (b.gx > 0 ? 1 : -1) : 0, ddy = ddx ? 0 : (b.gy > 0 ? 1 : -1);
+        float gvx, gvy;
+        b.gravityAt(i, gvx, gvy);
+        int ddx = std::abs(gvx) > std::abs(gvy) ? (gvx > 0 ? 1 : -1) : 0, ddy = ddx ? 0 : (gvy > 0 ? 1 : -1);
         int ux = x + ddx, uy = y + ddy;
         bool below = b.has(ux, uy);
         if (!below) {
@@ -826,7 +898,7 @@ void flowBody(Body& b) {
             if (!b.has(nx, ny)) continue;
             Cell& n = b.cells[ny * kS + nx];
             float hn = (n.v + n.f) / kMlPerM3 / kBodyArea;
-            float drive = std::max(0.f, b.gx * dx + b.gy * dy) + (h - hn) / kM;
+            float drive = std::max(0.f, gvx * dx + gvy * dy) + (h - hn) / kM;
             if (drive <= 0) continue;
             float u = filmSpeed(h, mu, drive);
             fastest = std::max(fastest, u);
@@ -1265,6 +1337,14 @@ void init(const CByondValue& pool, const CByondValue& stainT, const CByondValue&
         partNames[p] = parts[p];
         isFoot[p] = parts[p] == "r_foot" || parts[p] == "l_foot";
     }
+    torsoPart = -1, hitOrder.clear();
+    for (const char* n : {"r_hand", "l_hand", "head", "r_arm", "l_arm", "chest", "groin", "r_foot", "l_foot", "r_calf", "l_calf",
+                          "r_leg", "l_leg"})
+        for (int p = 0; p < partCount; p++)
+            if (partNames[p] == n) hitOrder.push_back(p);
+    for (int p = 0; p < partCount; p++)
+        if (partNames[p] == "chest") torsoPart = p;
+    ragdoll::init(parts);
     for (int i = 0; i < kS * kS; i++) {
         char ch = i < int(ownerMap.size()) ? ownerMap[i] : '.';
         owner[i] = ch >= 'a' && ch < 'a' + partCount ? int8_t(ch - 'a') : int8_t(-1);
@@ -1340,6 +1420,7 @@ std::string cut(const CByondValue& attacker, const CByondValue& target, float mx
     // A cut seeps along its length and gushes a little; deep in a limb it can nick an artery.
     float nx = (cx - ax), ny = (cy - ay), nl = std::max(1e-3f, std::hypot(nx, ny));
     bool arterial = unit(rng) < arteryChance(owner[hitCell]) * 0.6f;
+    ragdoll::hit(b->id, x + 0.5f, y + 0.5f, nx / nl, ny / nl, 0.5f, true);
     spatter(*b, x, y, 5, std::atan2(-ny, -nx), 0.9f, 1.5f, 4);  // cast-off, back toward the attacker
     addWound(*b, x, y, -nx / nl, -ny / nl, arterial ? 6 : 0.6f + unit(rng) * 1.4f, arterial);
     for (int t = -len + 1; t < len; t += 2) {
@@ -1396,6 +1477,10 @@ bool blunt(const CByondValue& attacker, const CByondValue& target, float mx, flo
         b->cells[hit].mark = 2;
         float nx = cx - ax, ny = cy - ay, nl = std::max(1e-3f, std::hypot(nx, ny));
         addWound(*b, x, y, -nx / nl, -ny / nl, 0.3f + unit(rng) * 0.6f, false);
+    }
+    {
+        float nx = cx - ax, ny = cy - ay, nl = std::max(1e-3f, std::hypot(nx, ny));
+        ragdoll::hit(b->id, x + 0.5f, y + 0.5f, nx / nl, ny / nl, 1.8f, lacerated);  // a blow rocks a ragdoll hard
     }
     part = partNames[o];
     hx = float(x), hy = float(y);
@@ -1830,6 +1915,23 @@ void setTransform(const CByondValue& mob, const float m[6], bool dead) {
     if (!b) return;
     b->setTransform(m[0], m[1], m[2], m[3], m[4], m[5]);
     b->dead = dead;
+}
+
+void setPose(u4c id, int part, const float p[6]) {
+    Body* b = bodyOf(id);
+    if (!b || part < 0 || part >= 16) return;
+    std::memcpy(b->pose[part], p, sizeof(float) * 6);
+    b->hasPose[part] = true;
+    b->posed = true;
+    b->refreshPoses();
+}
+
+void clearPose(u4c id) {
+    Body* b = bodyOf(id);
+    if (!b) return;
+    b->posed = false;
+    for (bool& h : b->hasPose) h = false;
+    b->refreshPoses();
 }
 
 void setShield(const CByondValue& mob, bool on) {

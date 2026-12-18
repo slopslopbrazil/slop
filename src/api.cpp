@@ -227,7 +227,7 @@ extern "C" BYOND_EXPORT CByondValue LiquidStep(u4c n, CByondValue v[]) {
     if (!stopped) vapor::step();
     lap();
     if (stopped) blood::stepFrozen();
-    else blood::step();
+    else blood::step(), ragdoll::step();  // ragdolls hold still in stopped time too
     lap();
     light::step();
     lap();
@@ -633,3 +633,47 @@ extern "C" BYOND_EXPORT CByondValue TimeStop(u4c n, CByondValue v[]) {
 
 // PowerCount(): how many orbs are out (charging, flying or holding).
 extern "C" BYOND_EXPORT CByondValue PowerCount(u4c, CByondValue[]) { return num(float(powers::count())); }
+
+// --- Ragdolls (ragdoll.cpp) ---
+// RagdollStart(mob, limbs, vx, vy, tip, walk): the body becomes a ragdoll (see ragdoll::start).
+extern "C" BYOND_EXPORT CByondValue RagdollStart(u4c n, CByondValue v[]) {
+    if (n < 2) return num(0);
+    ragdoll::start(v[0], v[1], n > 2 ? numOf(v[2]) : 0, n > 3 ? numOf(v[3]) : 0, n > 4 ? numOf(v[4]) : 0, n > 5 ? numOf(v[5]) : 0);
+    return num(1);
+}
+// RagdollStop(mob): back to its normal animation (DM resets the limbs' transforms).
+extern "C" BYOND_EXPORT CByondValue RagdollStop(u4c n, CByondValue v[]) {
+    if (n) ragdoll::stop(v[0]);
+    return num(1);
+}
+// RagdollMode(mob, mode, strength, ticks): 0 limp, 1 downed, 2 dying (for ticks), 3 getting up.
+extern "C" BYOND_EXPORT CByondValue RagdollMode(u4c n, CByondValue v[]) {
+    if (n >= 2) ragdoll::setMode(v[0], int(numOf(v[1])), n > 2 ? numOf(v[2]) : 0, n > 3 ? int(numOf(v[3])) : 0);
+    return num(1);
+}
+// RagdollPush(mob, vx, vy): a shove, px/s (vy: up off the floor).
+extern "C" BYOND_EXPORT CByondValue RagdollPush(u4c n, CByondValue v[]) {
+    if (n >= 3) ragdoll::push(v[0], numOf(v[1]), numOf(v[2]));
+    return num(1);
+}
+// RagdollCrawl(mob, dir): -1 west, 1 east, 0 still.
+extern "C" BYOND_EXPORT CByondValue RagdollCrawl(u4c n, CByondValue v[]) {
+    if (n >= 2) ragdoll::setCrawl(v[0], int(numOf(v[1])));
+    return num(1);
+}
+// RagdollSync(mob, limbs): after parts are cut off, which are left.
+extern "C" BYOND_EXPORT CByondValue RagdollSync(u4c n, CByondValue v[]) {
+    if (n >= 2) ragdoll::sync(v[0], v[1]);
+    return num(1);
+}
+// RagdollState(mob): list(lean in degrees, pelvis height px, asleep), or null if it is not a ragdoll.
+extern "C" BYOND_EXPORT CByondValue RagdollState(u4c n, CByondValue v[]) {
+    float lean, height;
+    bool asleep;
+    if (!n || !ragdoll::state(v[0], lean, height, asleep)) return nullValue();
+    CByondValue list = nullValue(), items[3] = {num(lean), num(height), num(asleep ? 1.f : 0.f)};
+    if (!Byond_CreateList(&list) || !Byond_WriteList(&list, items, 3)) return nullValue();
+    return list;
+}
+// RagdollCount(): how many bodies are ragdolls.
+extern "C" BYOND_EXPORT CByondValue RagdollCount(u4c, CByondValue[]) { return num(float(ragdoll::count())); }
